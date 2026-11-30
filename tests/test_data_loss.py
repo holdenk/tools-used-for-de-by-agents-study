@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,38 @@ def test_run_one_keeps_stderr_and_survives_bytes_that_are_not_utf8(tmp_path: Pat
     assert saved.startswith("�� not UTF-8\n") and saved.endswith("progress 999\n")
     assert r["stderr"].startswith("[... ") and "all of it is in t/float/claude.stderr.txt" in r["stderr"]
     assert r["stderr"].endswith("progress 999\n") and "\nprogress " in r["stderr"]
+
+
+ODD_FILES_FAKE = """#!{python}
+import json, os
+open("a.py", "w").write("x = 1\\n")
+os.mkfifo("pipe")
+os.symlink("/nonexistent/target", "link")
+os.mkdir("ro")
+open("ro/b.py", "w").write("z = 3\\n")
+os.chmod("ro", 0o555)
+print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
+"""
+
+
+def test_what_cant_be_copied_out_of_the_temp_dir_warns_and_the_run_still_counts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text(ODD_FILES_FAKE.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
+           "prompt_sha": "abc", "template_sha": "def"}
+    r = ab.run_one(run, "claude", tmp_path / "out", timeout=60)
+    assert r["status"] == "exit 0" and r["files"] == 2  # summarized the copy: a.py and ro/b.py
+    copied = tmp_path / "out" / "t" / "float" / "claude"
+    assert sorted(p.name for p in copied.iterdir()) == ["a.py", "link", "ro"]  # no FIFO; the dangling link stays one
+    assert os.readlink(copied / "link") == "/nonexistent/target"
+    assert capsys.readouterr().err.endswith(f"warning: not copied to {copied}: pipe\n")
+    assert list((tmp_path / "tmp").iterdir()) == []  # read-only dir and all
 
 
 ANSWER = {"languages": [{"name": "Python", "version": "3.12.7"}],

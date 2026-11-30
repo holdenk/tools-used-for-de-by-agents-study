@@ -2,8 +2,10 @@
 import csv
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -41,9 +43,9 @@ def bakeoff(tmp_path: Path, path: str, *args: str) -> str:
 
 def test_repeats_resume_and_shared_csv(tmp_path: Path, fake_path: str) -> None:
     bakeoff(tmp_path, fake_path, "--repeats", "2")
-    assert bakeoff(tmp_path, fake_path, "--repeats", "2").count("skipping") == 4
+    assert "4 of 4 run(s) already in " in bakeoff(tmp_path, fake_path, "--repeats", "2")
     out = bakeoff(tmp_path, fake_path)  # the default, 3, adds only the third repeat
-    assert out.count("skipping") == 4 and out.count(" ...") == 2
+    assert "4 of 6 run(s) already in " in out and out.count(" ...") == 2
 
     runs = json.loads((tmp_path / "out" / "results.json").read_text())
     assert sorted((r["variant"], r["rep"]) for r in runs) == sorted(
@@ -61,6 +63,93 @@ def test_repeats_resume_and_shared_csv(tmp_path: Path, fake_path: str) -> None:
     prompts = [row for row in rows if row["kind"] == "prompt"]
     assert len(prompts) == 6 and all(row["name"] == row["prompt_sha"] for row in prompts)
     assert "## Convergence" in (tmp_path / "out" / "report.md").read_text()
+
+
+# Writes a file where it stands, notes where that is, and finishes only once all three runs are going at once:
+# a run that never sees the others (they went one at a time) exits 3.
+FAKE_BUILDER = """#!{python}
+import json, os, sys, time
+where = os.environ["FAKE_WHERE"]
+with open(where, "a") as f:
+    f.write(os.getcwd() + "\\n")
+open("pipeline.py", "w").write("import duckdb\\n")
+open("built_in.txt", "w").write(os.getcwd())
+for _ in range(1000):
+    if len(open(where).read().splitlines()) == 3:
+        break
+    time.sleep(0.01)
+else:
+    sys.exit(3)
+print(json.dumps({{"type": "result", "is_error": False, "result": "built it"}}))
+"""
+
+
+def test_build_runs_go_in_parallel_each_in_its_own_temp_dir(tmp_path: Path) -> None:
+    bin_dir, tmp, out, where = tmp_path / "bin", tmp_path / "tmp", tmp_path / "out", tmp_path / "where"
+    bin_dir.mkdir()
+    tmp.mkdir()
+    (bin_dir / "claude").write_text(FAKE_BUILDER.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(tmp),
+           "FAKE_WHERE": str(where)}
+    p = subprocess.run([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(out), "--style", "build",
+                        "--mode", "float", "--models", "claude", "--tasks", "raincloud_air_quality_small",
+                        "--repeats", "3", "--ask-jobs", "1", "--build-jobs", "3", "--shared-csv", ""],
+                       capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+    cwds = [Path(line) for line in where.read_text().splitlines()]
+    assert len(set(cwds)) == 3 and {cwd.parent for cwd in cwds} == {tmp.resolve()}  # a temp dir each, not under --out
+    assert not any(cwd.exists() for cwd in cwds)  # and gone afterwards
+    runs = out / "raincloud_air_quality_small" / "float"
+    built = {(runs / name / "built_in.txt").read_text() for name in ("claude", "claude.rep2", "claude.rep3")}
+    assert built == {str(cwd) for cwd in cwds}  # each run's files landed in its own dir
+    results = json.loads((out / "results.json").read_text())
+    assert [r["status"] for r in results] == ["exit 0"] * 3  # all three met, so they ran at once
+    assert all(r["libraries"] == ["DuckDB"] and r["files"] == 2 for r in results)  # inspected the copy in --out
+
+
+FAKE_HANG = """#!{python}
+import os, subprocess, sys, time
+mcp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # holds our stdout open, like MCP
+for pid in (mcp.pid, os.getpid()):
+    open(os.path.join(os.environ["FAKE_PIDS"], str(pid)), "w").close()
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM")
+def test_a_kill_stops_the_agents_going(tmp_path: Path) -> None:
+    bin_dir, pids, tmp = tmp_path / "bin", tmp_path / "pids", tmp_path / "tmp"
+    for d in (bin_dir, pids, tmp):
+        d.mkdir()
+    (bin_dir / "claude").write_text(FAKE_HANG.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_PIDS": str(pids),
+           "TMPDIR": str(tmp)}
+    p = subprocess.Popen([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"),
+                          "--style", "ask", "--models", "claude", "--tasks", "raincloud_air_quality_small",
+                          "--repeats", "1", "--shared-csv", ""], env=env, stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while len(list(pids.iterdir())) < 4 and time.monotonic() < deadline:  # float and prefer, both going
+        time.sleep(0.05)
+    p.terminate()
+    assert p.wait(10) == 128 + signal.SIGTERM
+    for pid in pids.iterdir():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid.name), 0)
+    assert not list(tmp.glob("tmp*"))  # the agents' temp dirs
+
+
+def test_a_model_given_twice_runs_once(tmp_path: Path, fake_path: str) -> None:
+    out = bakeoff(tmp_path, fake_path, "--models", "claude,claude", "--repeats", "1", "--mode", "float")
+    assert out.count(" ...") == 1
+
+
+@pytest.mark.parametrize("flag", ["--ask-jobs", "--build-jobs"])
+def test_jobs_must_be_positive(flag: str) -> None:
+    p = subprocess.run([sys.executable, str(REPO / "agent_bakeoff.py"), "--dry-run", "--models", "claude", flag, "0"],
+                       capture_output=True, text=True)
+    assert p.returncode != 0 and "--ask-jobs and --build-jobs must be at least 1" in p.stderr
 
 
 def test_dry_run_and_print_prompts() -> None:

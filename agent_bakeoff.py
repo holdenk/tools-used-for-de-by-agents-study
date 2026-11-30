@@ -18,9 +18,13 @@ report which tools it used, and is inspected for languages, libraries and versio
 Writes <out>/report.md and <out>/results.json, and keeps a CSV tally that a rerun
 restores from, so no (task, variant, model, repeat) runs twice.
 
+Runs go in parallel (--ask-jobs 20, --build-jobs 10), each agent in its own temp dir,
+copied into its <out> directory when done.
+
 A run that stops because the agent CLI is out of quota is logged but never recorded,
-so a rerun redoes it. The bakeoff pauses (--quota-wait, 24h) and retries that run, up to
---quota-retries (10) times, then stops with exit code 75. Cortex doesn't pause: its
+so a rerun redoes it. The bakeoff starts no new runs, lets the ones going end, pauses
+(--quota-wait, 24h) and retries that run, up to --quota-retries (10) times, then stops
+with exit code 75. Cortex doesn't pause: its
 first quota error skips the rest of its runs, and the bakeoff goes on and exits with
 code 75. A run whose access is blocked (a gateway or org policy, or a failed login)
 isn't recorded either; the bakeoff goes on without pausing and exits with code 77.
@@ -30,8 +34,8 @@ fills in and an optional `prefer: Tool, Tool` front-matter header.
 """
 import argparse
 import collections
+import contextlib
 import csv
-import functools
 import hashlib
 import io
 import json
@@ -39,12 +43,16 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
@@ -595,6 +603,7 @@ QUOTA_EXIT = 75  # EX_TEMPFAIL from sysexits.h: try again later
 BLOCKED_EXIT = 77  # EX_NOPERM from sysexits.h: permission denied
 # stricter quotas than a pause outlasts: on the first quota error, skip the model's remaining runs instead of pausing
 SKIP_ON_QUOTA = ("cortex",)
+EXPORT_EVERY = 60  # seconds between report.md / results.json rewrites; the tally is rewritten after every run
 
 
 class RunNotRecorded(Exception):
@@ -661,26 +670,104 @@ def clock(t: float | None = None) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
 
 
-def run_with_quota_retries(attempt: Callable[[], Result], header: str, retries: int, wait_hours: float,
-                           sleep: Callable[[float], None] = time.sleep) -> Result | None:
-    """attempt()'s result. Each time it stops on quota, log it, pause wait_hours, then try again, up to `retries`
-    times; None once they're used up. A quota-stopped attempt returns nothing, so it's never recorded."""
-    for n in range(retries + 1):
-        print(header + (f" (quota retry {n}/{retries})" if n else "") + " ...", flush=True)
-        try:
-            return attempt()
-        except QuotaExhausted as e:
-            print(f"    {clock()}: OUT OF QUOTA: {e}", flush=True)
-            print("    not recorded, so a rerun with the same --out will redo this run", flush=True)
-            if n == retries:
-                if retries:
-                    print(f"    still out of quota after {retries} quota retr{'y' if retries == 1 else 'ies'}; "
-                          "giving up", flush=True)
-                return None
-            print(f"    pausing {wait_hours:g}h, until {clock(time.time() + wait_hours * 3600)}, "
-                  f"then quota retry {n + 1} of {retries}", flush=True)
-            sleep(wait_hours * 3600)
-    return None
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class Job(NamedTuple):
+    header: str  # unique: "[i/n] task / variant / model"
+    run: Run
+    model: str
+    rep: int
+
+
+def schedule(jobs: Iterable[Job], start: Callable[[Job], Result], slots: dict[str, int], retries: int,
+             wait_hours: float, sleep: Callable[[float], None] = time.sleep
+             ) -> Generator[tuple[Job, str, Result | None], None, None]:
+    """Run start(job) on worker threads, up to slots[style] at once, yielding (job, outcome, result) as each ends.
+    Outcome is ok (with the result), blocked, skipped, gave up, or not started. Only this thread decides anything:
+    on a quota error nothing new starts, and once the runs going end it pauses wait_hours and retries, up to
+    `retries` times a job. SKIP_ON_QUOTA models skip the rest of their jobs instead; a job that gives up leaves
+    everything not yet started. A job that crashes stops new ones too, and is raised once the runs going end;
+    ^C, a kill, or the caller stopping kills the agents going, since nothing is left to record them."""
+    queues: dict[str, collections.deque[Job]] = {style: collections.deque() for style in slots}
+    for job in jobs:
+        queues[job.run["style"]].append(job)
+    tries: Counter[str] = Counter()  # header -> quota retries so far
+    skipping: set[str] = set()
+    running: dict[Future[Result], Job] = {}
+    pausing = giving_up = False
+    crash: Exception | None = None
+    STOPPING.clear()
+    pool = ThreadPoolExecutor(sum(slots.values()))
+    try:
+        while True:
+            if giving_up:
+                for q in queues.values():
+                    while q:
+                        yield q.popleft(), "not started", None
+            elif not pausing and not crash:
+                for style, q in queues.items():
+                    while q and sum(j.run["style"] == style for j in running.values()) < slots[style]:
+                        job = q.popleft()
+                        if job.model in skipping:
+                            log(f"{job.header}: {job.model} is out of quota, skipping")
+                            yield job, "skipped", None
+                            continue
+                        n = tries[job.header]
+                        log(job.header + (f" (quota retry {n}/{retries})" if n else "") + " ...")
+                        running[pool.submit(start, job)] = job
+            if not running:
+                if crash:
+                    raise crash
+                if not pausing or giving_up:
+                    return
+                log(f"{clock()}: pausing {wait_hours:g}h, until {clock(time.time() + wait_hours * 3600)}, "
+                    "then retrying the runs that ran out of quota")
+                sleep(wait_hours * 3600)
+                pausing = False
+                continue
+            ended, _ = wait(running, return_when=FIRST_COMPLETED)
+            for fut in ended:
+                job = running.pop(fut)
+                try:
+                    yield job, "ok", fut.result()
+                except AccessBlocked as e:  # waiting won't fix it, so don't: skip this run and go on
+                    log(f"{job.header}: {clock()}: ACCESS BLOCKED: {e}")
+                    log(f"{job.header}: not recorded, so a rerun with the same --out will redo this run once "
+                        "access is fixed; going on without pausing")
+                    yield job, "blocked", None
+                except QuotaExhausted as e:
+                    log(f"{job.header}: {clock()}: OUT OF QUOTA: {e}")
+                    log(f"{job.header}: not recorded, so a rerun with the same --out will redo this run")
+                    n = tries[job.header]
+                    if job.model in SKIP_ON_QUOTA:
+                        if job.model not in skipping:
+                            log(f"{job.header}: skipping the rest of {job.model}'s runs instead of pausing; "
+                                "the other models go on")
+                        skipping.add(job.model)
+                        yield job, "skipped", None
+                    elif n == retries:
+                        if retries:
+                            log(f"{job.header}: still out of quota after {retries} quota "
+                                f"retr{'y' if retries == 1 else 'ies'}; giving up")
+                        giving_up = True
+                        yield job, "gave up", None
+                    else:
+                        tries[job.header] += 1
+                        queues[job.run["style"]].appendleft(job)
+                        if not pausing and running:
+                            log(f"{job.header}: no new runs start until the {len(running)} going end and a "
+                                f"{wait_hours:g}h pause")
+                        pausing = True
+                except Exception as e:  # a bug or a full disk: nothing new starts; raised once the rest end
+                    log(f"{job.header}: CRASHED: {e!r}")
+                    crash = crash or e
+    except BaseException:
+        kill_agents()
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 STDERR_TAIL = 2000  # characters of stderr the tally and report keep; all of it is in <model>.stderr.txt
@@ -702,25 +789,72 @@ def run_dir_name(model: str, rep: int) -> str:
     return re.sub(r"[^\w.\-]", "_", model) + ("" if rep == 1 else f".rep{rep}")
 
 
+LIVE: set[subprocess.Popen[str]] = set()  # agents running, so kill_agents can stop them
+LIVE_LOCK = threading.Lock()
+STOPPING = threading.Event()  # set by kill_agents, so an agent that starts after it is killed too
+
+
+def kill(p: subprocess.Popen[str]) -> None:
+    """The agent and everything it started: its MCP servers hold its pipes open."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (AttributeError, ProcessLookupError):  # Windows has no process groups; or they're gone
+        p.kill()
+
+
+def kill_agents() -> None:
+    with LIVE_LOCK:
+        STOPPING.set()
+        for p in LIVE:
+            kill(p)
+
+
+def agent(cmd: list[str], cwd: str, timeout: int) -> tuple[str, str, int | None]:
+    """subprocess.run with captured output and a timeout, but kill_agents can stop it: (stdout, stderr, exit code),
+    or the output so far and None on a timeout. UTF-8 whatever the locale, a stray byte becoming U+FFFD."""
+    with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                          errors="replace", start_new_session=True) as p:
+        with LIVE_LOCK:
+            if STOPPING.is_set():
+                kill(p)
+            LIVE.add(p)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            return out, err, p.returncode
+        except subprocess.TimeoutExpired as e:  # its output so far, as bytes even in text mode
+            kill(p)
+            p.wait()
+            out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
+            return out, err, None
+        except BaseException:
+            kill(p)
+            raise
+        finally:
+            with LIVE_LOCK:
+                LIVE.discard(p)
+
+
 def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Result:
     wd = root / run["task"] / run["variant"] / run_dir_name(model, rep)
     shutil.rmtree(wd, ignore_errors=True)  # partial dir from a crashed run
-    wd.mkdir(parents=True)
+    wd.parent.mkdir(parents=True, exist_ok=True)
     prompt = run["prompt"]
-    if is_extra(model):
-        cmd = extra_cmd(model, prompt)
-    else:
-        cmd = ["agent", "-p", "--yolo", "--trust", "--model", model,
-               "--output-format", "stream-json", "--workspace", str(wd), prompt]
     t0 = time.time()
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))  # for version lag vs releases at run time
-    code: int | None
-    try:  # UTF-8 whatever the locale, and a stray non-UTF-8 byte becomes U+FFFD instead of crashing the bakeoff
-        p = subprocess.run(cmd, cwd=wd, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
-        stream, err, status, code = p.stdout, p.stderr, f"exit {p.returncode}", p.returncode
-    except subprocess.TimeoutExpired as e:  # its output so far, as bytes even with text=True
-        stream, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
-        status, code = "TIMEOUT", None  # stderr too: a CLI can report a quota error, then hang until the timeout
+    # the agent works in a temp dir, away from the other runs; cleaned up even when it leaves read-only dirs
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cmd = extra_cmd(model, prompt) if is_extra(model) else [
+            "agent", "-p", "--yolo", "--trust", "--model", model, "--output-format", "stream-json",
+            "--workspace", tmp, prompt]
+        stream, err, code = agent(cmd, tmp, timeout)
+        wall_s = round(time.time() - t0)
+        try:  # a copy, not a move: /tmp is often another filesystem
+            shutil.copytree(tmp, wd, symlinks=True, dirs_exist_ok=True)
+        except shutil.Error as e:  # copies what it can, then lists what it couldn't (a FIFO, say)
+            print(f"    warning: not copied to {wd}: {', '.join(Path(src).name for src, _, _ in e.args[0])}",
+                  file=sys.stderr, flush=True)
+    # stderr too: a CLI can report a quota error, then hang until the timeout
+    status = "TIMEOUT" if code is None else f"exit {code}"
     stream_file = wd.parent / f"{wd.name}.stream.jsonl"
     stream_file.write_text(stream, encoding="utf-8")
     stderr_file = wd.parent / f"{wd.name}.stderr.txt"
@@ -734,7 +868,7 @@ def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Res
         status += ", invalid answer"
     return {"task": run["task"], "variant": run["variant"], "style": run["style"], "mode": run["mode"],
             "preferred": run["preferred"], "model": model, "rep": rep, "started": started, "status": status,
-            "wall_s": round(time.time() - t0), "prompt_sha": run["prompt_sha"], "template_sha": run["template_sha"],
+            "wall_s": wall_s, "prompt_sha": run["prompt_sha"], "template_sha": run["template_sha"],
             "prompt": prompt,
             **summary, "stderr": tail(err, STDERR_TAIL, str(stderr_file.relative_to(root)))}
 
@@ -1262,6 +1396,8 @@ def main() -> int:
                          "model's choices are. "
                          "All repeat-1 runs go first, then repeat 2, and so on. Raising it on a resumed run adds "
                          "only the new repeats")
+    ap.add_argument("--ask-jobs", type=int, default=20, help="ask runs at once (default %(default)s)")
+    ap.add_argument("--build-jobs", type=int, default=10, help="build runs at once (default %(default)s)")
     ap.add_argument("--dry-run", action="store_true", help="print the (task, variant, model) runs and exit")
     ap.add_argument("--print-prompts", action="store_true", help="print each rendered prompt and exit")
     a = ap.parse_args()
@@ -1289,10 +1425,13 @@ def main() -> int:
         sys.exit(f"only claude takes a :<model> suffix: {', '.join(bad)}")
     if a.match:
         models = [m for m in models if re.search(a.match, m)]
+    models = list(dict.fromkeys(models))  # a model twice would run twice at once, in the same dir
     if a.repeats < 1:
         sys.exit("--repeats must be at least 1")
     if a.quota_wait < 0 or a.quota_retries < 0:
         sys.exit("--quota-wait and --quota-retries can't be negative")
+    if a.ask_jobs < 1 or a.build_jobs < 1:
+        sys.exit("--ask-jobs and --build-jobs must be at least 1")
     todo = [(run, m, rep) for rep in range(1, a.repeats + 1) for run in runs for m in models]
     if a.dry_run:
         for run, m, rep in todo:
@@ -1319,52 +1458,49 @@ def main() -> int:
     left = 0
     blocked: Counter[str] = Counter()  # model -> runs skipped because its access was blocked
     quota_skipped: Counter[str] = Counter()  # SKIP_ON_QUOTA model -> runs skipped once it ran out of quota
-    for i, (run, m, rep) in enumerate(todo, 1):
-        key = (run["task"], run["variant"], m, rep)
-        label = f"{run['task']} / {run['variant']} / {m}" + (f" #{rep}" if rep > 1 else "")
-        if key in done:
-            print(f"[{i}/{len(todo)}] {label} already in {tally}, skipping", flush=True)
-            continue
-        if quota_skipped[m]:
-            quota_skipped[m] += 1
-            print(f"[{i}/{len(todo)}] {label}: {m} is out of quota, skipping", flush=True)
-            continue
-        skip_on_quota = m in SKIP_ON_QUOTA
+
+    def export() -> None:
+        (root / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+        (root / "report.md").write_text(report(results), encoding="utf-8")
+
+    jobs = [Job(f"[{i}/{len(todo)}] {run['task']} / {run['variant']} / {m}" + (f" #{rep}" if rep > 1 else ""),
+                run, m, rep)
+            for i, (run, m, rep) in enumerate(todo, 1) if (run["task"], run["variant"], m, rep) not in done]
+    if len(jobs) < len(todo):
+        log(f"{len(todo) - len(jobs)} of {len(todo)} run(s) already in {tally}, skipping them")
+    exported = time.monotonic()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so schedule can kill the agents
+    # closed here, not whenever the generator is collected: exiting joins the worker threads, agents and all
+    with contextlib.closing(schedule(jobs, lambda j: run_one(j.run, j.model, root, a.timeout, j.rep),
+                                     {"ask": a.ask_jobs, "build": a.build_jobs},
+                                     a.quota_retries, a.quota_wait)) as ends:
         try:
-            maybe = run_with_quota_retries(functools.partial(run_one, run, m, root, a.timeout, rep),
-                                           f"[{i}/{len(todo)}] {label}",
-                                           0 if skip_on_quota else a.quota_retries, a.quota_wait)
-        except AccessBlocked as e:  # waiting won't fix it, so don't: skip this run and go on
-            blocked[m] += 1
-            print(f"    {clock()}: ACCESS BLOCKED: {e}", flush=True)
-            print("    not recorded, so a rerun with the same --out will redo this run once access is fixed; "
-                  "going on without pausing", flush=True)
-            continue
-        if maybe is None and skip_on_quota:
-            quota_skipped[m] += 1
-            print(f"    skipping the rest of {m}'s runs instead of pausing; the other models go on", flush=True)
-            continue
-        if maybe is None:
-            out_of_quota = m
-            left = sum((t["task"], t["variant"], tm, trep) not in done for t, tm, trep in todo[i - 1:])
-            break
-        r = maybe
-        r["harness_commit"] = harness
-        print(f"    {r['status']} {r['wall_s']}s langs={list(r['languages'])} libs={r['libraries']}"
-              + (f" preferred: {preferred_cell(r)}" if r["preferred"] else ""), flush=True)
-        results.append(r)
-        write_tally(tally, results)
-        if shared:
-            try:
-                append_shared(shared, observations(r, out))
-            except (OSError, ValueError, TypeError) as e:  # the next invocation's sync_shared backfills it
-                print(f"    warning: couldn't add this run to {shared}: {e}", file=sys.stderr, flush=True)
-        done.add(key)
-        (root / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
-        (root / "report.md").write_text(report(results), encoding="utf-8")
-    if results:  # also repairs exports when a resumed run had nothing left to do
-        (root / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
-        (root / "report.md").write_text(report(results), encoding="utf-8")
+            for job, outcome, r in ends:
+                if r is not None:
+                    r["harness_commit"] = harness
+                    log(f"{job.header}: {r['status']} {r['wall_s']}s langs={list(r['languages'])} "
+                        f"libs={r['libraries']}" + (f" preferred: {preferred_cell(r)}" if r["preferred"] else ""))
+                    results.append(r)
+                    write_tally(tally, results)
+                    if shared:
+                        try:
+                            append_shared(shared, observations(r, out))
+                        except (OSError, ValueError, TypeError) as e:  # the next run's sync_shared backfills it
+                            print(f"    warning: couldn't add this run to {shared}: {e}", file=sys.stderr,
+                                  flush=True)
+                    if time.monotonic() - exported > EXPORT_EVERY:
+                        export()
+                        exported = time.monotonic()
+                elif outcome == "blocked":
+                    blocked[job.model] += 1
+                elif outcome == "skipped":
+                    quota_skipped[job.model] += 1
+                else:  # gave up, or never started because a model did
+                    out_of_quota = out_of_quota or job.model
+                    left += 1
+        finally:
+            if results:  # also repairs exports when a resumed run had nothing left to do
+                export()
     if blocked:
         print(f"\nACCESS BLOCKED for {sum(blocked.values())} run(s), none of them recorded: "
               + ", ".join(f"{m} ×{n}" for m, n in blocked.most_common())

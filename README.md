@@ -256,7 +256,7 @@ python3 agent_bakeoff.py --out bakeoff-ask --style ask --mode float --repeats 20
 - `--mode float|prefer|both` (default both). `--prefer` overrides every selected
   task's `prefer:` header and gets its own variant (`prefer-flink+kafka`), so it
   doesn't collide with default-preference runs.
-- Output goes to `<out>/<task>/<variant>/<model>/` (the agent's workspace) and
+- Output goes to `<out>/<task>/<variant>/<model>/` (what the agent left in its workspace) and
   `<out>/<task>/<variant>/<model>.stream.jsonl` (its raw stream), with the exact
   prompt in `<model>.prompt.txt` and the CLI's whole stderr in `<model>.stderr.txt`. The
   variant is `float` or `prefer-<tools>`. Repeats after the first go to `<model>.rep<N>/`.
@@ -276,19 +276,29 @@ python3 agent_bakeoff.py --out bakeoff-ask --style ask --mode float --repeats 20
   adds only the new repeats. Rows from before `--repeats` count as repeat 1.
   Tallies from before tasks and modes existed load as `poi_s2 / legacy` (the old
   "Spark preferred" POI prompt).
+- Runs go in parallel: up to 20 ask runs (`--ask-jobs N`) and 10 build runs
+  (`--build-jobs N`) at once, started in plan order, so repeat 1 still goes first.
+  Each agent works in its own temp dir (`$TMPDIR`), copied into
+  `<out>/<task>/<variant>/<model>/` when it's done, so it doesn't sit next to other
+  models' runs. That's isolation, not a sandbox: a `--yolo` agent can still look
+  around. More at once means more chance of a rate limit, which counts as out of quota
+  (below). `wall_s` is the agent's own time, but agents sharing the box run slower, so
+  it isn't comparable with serial runs. The tally is written after every run;
+  `report.md` and `results.json` at most once a minute, and at the end. Ctrl-C or a
+  `kill` stops the agents going too; their runs aren't recorded.
 
 ### Running out of quota
 
 When an agent CLI stops because its account is out of quota (a usage limit, a rate
 limit, no credits left, or an AI gateway's usage cap), the run isn't recorded. It stays out of `tally.csv`, the
 report and the shared CSV, so a rerun with the same `--out` does it again. The
-bakeoff logs the error with a timestamp, pauses 24 hours (`--quota-wait HOURS`), then
-retries the same run. It does this up to 10 times (`--quota-retries N`; `0` stops at
-the first quota error), and a run that gets through resets the count. If the quota
-still hasn't come back, it stops with exit code 75 and says how many runs are left.
-Rerun with the same `--out` to pick them up, or leave the exhausted model out with
-`--models` or `--match`. The pause holds up every model, not just the one that ran
-out.
+bakeoff logs the error with a timestamp and starts no new runs. Once the runs already
+going end (and are recorded), it pauses 24 hours (`--quota-wait HOURS`), then retries
+the run. Each run gets up to 10 retries (`--quota-retries N`; `0` stops at the first
+quota error). If the quota still hasn't come back, it lets the runs going finish, then
+stops with exit code 75 and says how many runs are left. Rerun with the same `--out`
+to pick them up, or leave the exhausted model out with `--models` or `--match`. The
+pause holds up every model, not just the one that ran out.
 
 Cortex is the exception (`SKIP_ON_QUOTA`): its quotas are stricter than a pause
 outlasts, so its first quota error skips the rest of its runs, unrecorded, while the
