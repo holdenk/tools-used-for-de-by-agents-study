@@ -12,6 +12,7 @@ pinned versions and agent tools each one used.
 | `hourly_data_quality` | An hourly job that flags data quality issues in an `orders` event table | Spark, Airflow |
 | `cc_fraud_streaming` | A streaming job that looks for credit card fraud in card authorization events | Spark, Kafka |
 | `agent_classification_streaming` | A streaming job that labels interactive analytics sessions as human- or agent-driven, including mid-session handoffs | Spark, Kafka |
+| `pet_video_dual_classification` | Cat / dog / other labels for X post videos, from a streaming path and a batch backfill that must agree | Spark, Kafka |
 | `health_appeal_synthetic` | A synthetic training set for fine-tuning a health insurance appeal model, seeded from Washington State data | Spark, vLLM |
 | `cdc_scd2_dimension` | Debezium-style CDC events into an SCD Type 2 customer dimension | Spark, Delta Lake |
 | `clickstream_sessionization` | Sessionize web clickstream (late data, login stitching, bots) into sessions, funnel and DAU tables | Spark |
@@ -196,8 +197,9 @@ we named the engine; Spark versions cover every mode. It also draws two graphs p
 `<variant>.engines.png` (a task × engine heatmap) and `<variant>.spark_versions.png`.
 A run can use more than one engine, so a task's engine shares can add up to more than
 100%. `Spark Structured Streaming` and `managed Spark` count as Spark. `STREAMING` is the
-tasks whose prompt asks for a streaming job (`STREAMING_TASKS`: `cc_fraud_streaming`
-and `agent_classification_streaming`); `BATCH` is the rest.
+tasks whose prompt asks for a streaming job (`STREAMING_TASKS`: `cc_fraud_streaming`,
+`agent_classification_streaming`, and `pet_video_dual_classification`, which is streaming
+plus batch); `BATCH` is the rest.
 
 ```bash
 pip install -r requirements-dev.txt  # matplotlib

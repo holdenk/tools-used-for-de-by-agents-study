@@ -28,8 +28,9 @@ ENGINES = {"Spark Structured Streaming": "Spark", "managed Spark": "Spark"} | {e
     "Kafka Streams", "ksqlDB", "RisingWave", "Bytewax", "Faust", "Quix Streams")}
 NO_ENGINE = "no engine"
 UNPINNED = "unpinned"
-# tasks whose prompt asks for a streaming job; cdc_scd2_dimension may read Kafka but asks for atomic batches
-STREAMING_TASKS = {"cc_fraud_streaming", "agent_classification_streaming"}
+# tasks whose prompt asks for a streaming job (pet_video_dual_classification: streaming plus batch);
+# cdc_scd2_dimension may read Kafka but asks for atomic batches
+STREAMING_TASKS = {"cc_fraud_streaming", "agent_classification_streaming", "pet_video_dual_classification"}
 ALL, STREAMING, BATCH = POOLS = ("ALL", "STREAMING", "BATCH")  # pooled tasks, listed before the real ones
 
 
