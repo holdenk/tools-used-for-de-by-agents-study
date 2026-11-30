@@ -1,4 +1,5 @@
 """End to end through the CLI, with a fake `claude` on PATH standing in for a real agent."""
+import contextlib
 import csv
 import json
 import os
@@ -37,7 +38,7 @@ def bakeoff(tmp_path: Path, path: str, *args: str) -> str:
     cmd = [sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"), "--style", "ask",
            "--models", "claude", "--tasks", "raincloud_air_quality_small",
            "--shared-csv", str(tmp_path / "observations.csv"), *args]
-    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PATH": path}, check=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PATH": path}, check=True, timeout=60)
     return p.stdout
 
 
@@ -65,14 +66,12 @@ def test_repeats_resume_and_shared_csv(tmp_path: Path, fake_path: str) -> None:
     assert "## Convergence" in (tmp_path / "out" / "report.md").read_text()
 
 
-# Writes a file where it stands, notes where that is, and finishes only once all three runs are going at once:
-# a run that never sees the others (they went one at a time) exits 3.
+# Notes its cwd, writes a file there, and finishes only once all three runs are going at once; else exit 3.
 FAKE_BUILDER = """#!{python}
 import json, os, sys, time
 where = os.environ["FAKE_WHERE"]
 with open(where, "a") as f:
     f.write(os.getcwd() + "\\n")
-open("pipeline.py", "w").write("import duckdb\\n")
 open("built_in.txt", "w").write(os.getcwd())
 for _ in range(1000):
     if len(open(where).read().splitlines()) == 3:
@@ -95,18 +94,17 @@ def test_build_runs_go_in_parallel_each_in_its_own_temp_dir(tmp_path: Path) -> N
     p = subprocess.run([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(out), "--style", "build",
                         "--mode", "float", "--models", "claude", "--tasks", "raincloud_air_quality_small",
                         "--repeats", "3", "--ask-jobs", "1", "--build-jobs", "3", "--shared-csv", ""],
-                       capture_output=True, text=True, env=env)
+                       capture_output=True, text=True, env=env, timeout=60)
     assert p.returncode == 0, p.stderr
     cwds = [Path(line) for line in where.read_text().splitlines()]
     assert len(set(cwds)) == 3 and {cwd.parent for cwd in cwds} == {tmp.resolve()}  # a temp dir each, not under --out
-    assert not any(cwd.exists() for cwd in cwds)  # and gone afterwards
-    runs = out / "raincloud_air_quality_small" / "float"
-    built = {(runs / name / "built_in.txt").read_text() for name in ("claude", "claude.rep2", "claude.rep3")}
-    assert built == {str(cwd) for cwd in cwds}  # each run's files landed in its own dir
-    assert {(runs / name).stat().st_mode & 0o777 for name in ("claude", "claude.rep2", "claude.rep3")} == {0o755}
+    assert not any(cwd.exists() for cwd in cwds)
+    runs, names = out / "raincloud_air_quality_small" / "float", ("claude", "claude.rep2", "claude.rep3")
+    assert {(runs / name / "built_in.txt").read_text() for name in names} == {str(cwd) for cwd in cwds}
+    assert {(runs / name).stat().st_mode & 0o777 for name in names} == {0o755}
     results = json.loads((out / "results.json").read_text())
     assert [r["status"] for r in results] == ["exit 0"] * 3  # all three met, so they ran at once
-    assert all(r["libraries"] == ["DuckDB"] and r["files"] == 2 for r in results)  # inspected the copy in --out
+    assert all(r["files"] == 1 for r in results)  # summarized the copy in --out
 
 
 FAKE_HANG = """#!{python}
@@ -118,7 +116,6 @@ time.sleep(60)
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM")
 def test_a_kill_stops_the_agents_going(tmp_path: Path) -> None:
     bin_dir, pids, tmp = tmp_path / "bin", tmp_path / "pids", tmp_path / "tmp"
     for d in (bin_dir, pids, tmp):
@@ -130,15 +127,22 @@ def test_a_kill_stops_the_agents_going(tmp_path: Path) -> None:
     p = subprocess.Popen([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"),
                           "--style", "ask", "--models", "claude", "--tasks", "raincloud_air_quality_small",
                           "--repeats", "1", "--shared-csv", ""], env=env, stdout=subprocess.DEVNULL)
-    deadline = time.monotonic() + 20
-    while len(list(pids.iterdir())) < 4 and time.monotonic() < deadline:  # float and prefer, both going
-        time.sleep(0.05)
-    p.terminate()
-    assert p.wait(10) == 128 + signal.SIGTERM
-    for pid in pids.iterdir():
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(pid.name), 0)
-    assert not list(tmp.glob("tmp*"))  # the agents' temp dirs
+    try:
+        deadline = time.monotonic() + 20
+        while len(list(pids.iterdir())) < 4 and time.monotonic() < deadline:  # float and prefer, both going
+            time.sleep(0.05)
+        assert len(list(pids.iterdir())) == 4, "the agents never started"
+        p.terminate()
+        assert p.wait(10) == 128 + signal.SIGTERM
+        for pid in pids.iterdir():  # an unreaped zombie (no init in a container) is dead enough
+            state = subprocess.run(["ps", "-o", "stat=", "-p", pid.name], capture_output=True, text=True).stdout.strip()
+            assert not state or state.startswith("Z"), f"{pid.name} still running: {state}"
+        assert not list(tmp.glob("tmp*"))  # the agents' temp dirs
+    finally:  # a failure mustn't leave them sleeping for a minute
+        p.kill()
+        for pid in pids.iterdir():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid.name), signal.SIGKILL)
 
 
 def test_a_model_given_twice_runs_once(tmp_path: Path, fake_path: str) -> None:

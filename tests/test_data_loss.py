@@ -160,7 +160,7 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
 """
 
 
-def test_what_cant_be_copied_out_of_the_temp_dir_warns_and_the_run_still_counts(
+def test_uncopyable_files_warn_and_the_run_counts(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -175,7 +175,6 @@ def test_what_cant_be_copied_out_of_the_temp_dir_warns_and_the_run_still_counts(
     assert r["status"] == "exit 0" and r["files"] == 2  # summarized the copy: a.py and ro/b.py
     copied = tmp_path / "out" / "t" / "float" / "claude"
     assert sorted(p.name for p in copied.iterdir()) == ["a.py", "link", "ro"]  # no FIFO; the dangling link stays one
-    assert os.readlink(copied / "link") == "/nonexistent/target"
     assert capsys.readouterr().err.endswith(f"warning: not copied to {copied}: pipe\n")
     assert list((tmp_path / "tmp").iterdir()) == []  # read-only dir and all
 

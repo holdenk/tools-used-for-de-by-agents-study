@@ -698,7 +698,6 @@ def schedule(jobs: Iterable[Job], start: Callable[[Job], Result], slots: dict[st
     running: dict[Future[Result], Job] = {}
     pausing = giving_up = False
     crash: Exception | None = None
-    STOPPING.clear()
     pool = ThreadPoolExecutor(sum(slots.values()))
     try:
         while True:
@@ -765,6 +764,7 @@ def schedule(jobs: Iterable[Job], start: Callable[[Job], Result], slots: dict[st
         raise
     finally:
         pool.shutdown(cancel_futures=True)
+        STOPPING.clear()  # no worker is left to start an agent
 
 
 STDERR_TAIL = 2000  # characters of stderr the tally and report keep; all of it is in <model>.stderr.txt

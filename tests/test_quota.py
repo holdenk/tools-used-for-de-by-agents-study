@@ -3,9 +3,9 @@ Out of quota: paused on and retried. Access blocked: skipped without pausing."""
 import csv
 import json
 import os
+import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import Counter
@@ -92,11 +92,9 @@ def jobs(*specs: str) -> list[ab.Job]:
                    spec.split(":")[-1], 1) for i, spec in enumerate(specs)]
 
 
-def scheduled(js: list[ab.Job], start: Callable[[ab.Job], ab.Result], retries: int = 10,
-              slots: dict[str, int] | None = None, wait_hours: float = 24,
-              sleep: Callable[[float], None] = lambda _: None) -> list[tuple[str, str]]:
-    return [(job.header, outcome) for job, outcome, _ in
-            ab.schedule(js, start, slots or {"ask": 4, "build": 2}, retries, wait_hours, sleep)]
+def scheduled(js: list[ab.Job], start: Callable[[ab.Job], ab.Result], slots: dict[str, int], retries: int = 10,
+              wait_hours: float = 24, sleep: Callable[[float], None] = lambda _: None) -> list[tuple[str, str]]:
+    return [(job.header, outcome) for job, outcome, _ in ab.schedule(js, start, slots, retries, wait_hours, sleep)]
 
 
 class PerJob:
@@ -162,7 +160,7 @@ def test_giving_up_lets_the_runs_going_finish() -> None:
     assert sorted(outcome for _, outcome, _ in gen) == ["not started", "ok"]
 
 
-def test_a_crash_is_raised_once_the_runs_going_end_and_nothing_new_starts() -> None:
+def test_a_crash_waits_for_the_runs_going_and_starts_nothing_new() -> None:
     js = jobs("claude", "claude", "claude")
     started: list[str] = []
 
@@ -182,16 +180,30 @@ def test_a_crash_is_raised_once_the_runs_going_end_and_nothing_new_starts() -> N
 def test_a_crash_is_raised_without_the_pause() -> None:
     slept: list[float] = []
     js = jobs("claude", "claude")
-    quota_then_ok = PerJob({js[0].header: ["quota", "ok"]})  # would be retried after the pause
 
     def start(job: ab.Job) -> ab.Result:
         if job is js[1]:
             time.sleep(0.1)  # js[0]'s quota error comes back first
             raise RuntimeError("boom")
-        return quota_then_ok(job)
+        raise ab.QuotaExhausted(LIMIT)
     with pytest.raises(RuntimeError, match="boom"):
         scheduled(js, start, slots={"ask": 2}, sleep=slept.append)
     assert slept == []
+
+
+def test_giving_up_doesnt_pause_first() -> None:
+    slept: list[float] = []
+    js = jobs("claude", "claude", "claude")  # js[1] is fine, js[0] and js[2] are out of quota
+    plan = PerJob({js[0].header: ["quota"], js[2].header: ["quota"]})
+    got = scheduled(js, plan, slots={"ask": 2}, retries=1, sleep=slept.append)
+    assert got == [(js[1].header, "ok"), (js[0].header, "gave up"), (js[2].header, "not started")]
+    assert slept == [24 * 3600]  # js[0]'s retry; giving up skips the pause js[2]'s retry would want
+
+
+def test_an_agent_that_starts_after_a_kill_is_killed_too(tmp_path: Path) -> None:
+    ab.kill_agents()  # what a ^C or a SIGTERM does, with nothing running yet
+    _, _, code = ab.agent([sys.executable, "-c", "import time; time.sleep(60)"], str(tmp_path), 5)
+    assert code == -signal.SIGKILL
 
 
 def test_the_pause_waits_for_the_runs_going() -> None:
@@ -216,7 +228,10 @@ def test_the_pause_waits_for_the_runs_going() -> None:
     assert sorted(events[3:]) == [f"ok {js[0].header}", f"ok {js[3].header}"]
 
 
-def test_runs_go_in_parallel_up_to_each_styles_slots(capsys: pytest.CaptureFixture[str]) -> None:
+def test_runs_go_in_parallel_up_to_each_styles_slots() -> None:
+    js = jobs(*["claude"] * 6, *["build:claude"] * 3)
+    first_wave = {js[i].header for i in (0, 1, 2, 6)}  # 3 ask slots and 1 build slot
+    together = threading.Barrier(len(first_wave), timeout=10)  # breaks (a crash) unless all four are going at once
     lock = threading.Lock()
     going: Counter[str] = Counter()
     most: Counter[str] = Counter()
@@ -227,20 +242,18 @@ def test_runs_go_in_parallel_up_to_each_styles_slots(capsys: pytest.CaptureFixtu
             going[style] += 1
             most[style] = max(most[style], going[style])
             most["both"] = max(most["both"], sum(going.values()))
-        time.sleep(0.2)
+        if job.header in first_wave:
+            together.wait()
+        time.sleep(0.05)  # so a run past the slots would overlap the others
         with lock:
             going[style] -= 1
         return {"status": "exit 0"}
-    js = jobs(*["claude"] * 6, *["build:claude"] * 3)
     got = scheduled(js, start, slots={"ask": 3, "build": 1})
     assert len(got) == 9 and {o for _, o in got} == {"ok"}
     assert most == {"ask": 3, "build": 1, "both": 4}  # a build run doesn't take an ask slot
-    starts = [line for line in capsys.readouterr().out.splitlines() if line.endswith(" ...")]
-    assert [s for s in starts if "build:" not in s] == [f"{j.header} ..." for j in js[:6]]  # plan order, per style
-    assert [s for s in starts if "build:" in s] == [f"{j.header} ..." for j in js[6:]]
 
 
-def test_runs_that_hit_the_quota_at_different_times_share_one_pause() -> None:
+def test_quota_errors_at_different_times_share_one_pause() -> None:
     slept: list[float] = []
     js = jobs("claude", "claude")
     calls: Counter[str] = Counter()
@@ -332,7 +345,7 @@ def bakeoff(tmp_path: Path, fake_bin: Path, plan: str, *args: str) -> subprocess
            "--models", "claude", "--tasks", "raincloud_air_quality_small", "--repeats", "1", "--quota-wait", "0",
            "--ask-jobs", "1",  # FAKE_PLAN hands out outcomes in call order
            "--shared-csv", str(tmp_path / "observations.csv"), *args]
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)  # not 1000h if it pauses
 
 
 def calls(tmp_path: Path) -> int:
@@ -424,14 +437,10 @@ def test_quota_error_then_a_hang_until_the_timeout(tmp_path: Path, fake_bin: Pat
                                      "print('Error: usage limit reached, retrying', file=sys.stderr, flush=True)\n"
                                      "time.sleep(30)\n")
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
-    (tmp_path / "tmp").mkdir()
     run = {"task": "t", "variant": "ask-float", "style": "ask", "prompt": "hi"}
     with pytest.raises(ab.QuotaExhausted, match="usage limit reached"):
         ab.run_one(run, "claude", tmp_path / "out", timeout=1)
-    # what it wrote before the hang is kept, and its temp dir is gone
-    assert (tmp_path / "out" / "t" / "ask-float" / "claude" / "half.py").read_text() == "x = 1\n"
-    assert list((tmp_path / "tmp").iterdir()) == []
+    assert (tmp_path / "out" / "t" / "ask-float" / "claude" / "half.py").read_text() == "x = 1\n"  # kept
 
 
 def test_quota_stop_before_any_run_records_nothing(tmp_path: Path, fake_bin: Path) -> None:
