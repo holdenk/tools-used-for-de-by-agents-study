@@ -11,7 +11,7 @@ ignore = ["E501"]  # the LIBS / PINS regex tables read better unwrapped
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["agent_bakeoff.py", "compare_runs.py", "tests"]
+files = ["agent_bakeoff.py", "compare_runs.py", "analyze_engines.py", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

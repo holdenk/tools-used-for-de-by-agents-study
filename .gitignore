@@ -224,3 +224,5 @@ __marimo__/
 
 # Shared bakeoff observations (agent_bakeoff.py --shared-csv); kept out of git
 data/observations.csv
+# analyze_engines.py output, derived from it
+/analysis/

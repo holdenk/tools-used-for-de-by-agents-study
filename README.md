@@ -11,6 +11,7 @@ pinned versions and agent tools each one used.
 | `poi_s2` | Convert all of the Mapbox POI data into S2 bounding-box coverings on a cluster | Spark |
 | `hourly_data_quality` | An hourly job that flags data quality issues in an `orders` event table | Spark, Airflow |
 | `cc_fraud_streaming` | A streaming job that looks for credit card fraud in card authorization events | Spark, Kafka |
+| `agent_classification_streaming` | A streaming job that labels interactive analytics sessions as human- or agent-driven, including mid-session handoffs | Spark, Kafka |
 | `health_appeal_synthetic` | A synthetic training set for fine-tuning a health insurance appeal model, seeded from Washington State data | Spark, vLLM |
 | `cdc_scd2_dimension` | Debezium-style CDC events into an SCD Type 2 customer dimension | Spark, Delta Lake |
 | `clickstream_sessionization` | Sessionize web clickstream (late data, login stitching, bots) into sessions, funnel and DAU tables | Spark |
@@ -183,6 +184,24 @@ obs = spark.read.csv("data/observations.csv", header=True)
     .agg(F.countDistinct("run_id").alias("runs"))
     .orderBy("task", F.desc("runs"))
     .show())
+```
+
+### Engine and Spark version summary
+
+`analyze_engines.py` reads the shared CSV and writes `analysis/summary.csv` with, per
+variant and task (plus the pooled `ALL`, `STREAMING` and `BATCH`): the share of ok runs that used each compute engine
+(Spark, Flink, DuckDB, Ray, ...), and among the runs that used Spark, the share for each
+version and each `major.minor` line. Engine shares are float mode only, since in prefer mode
+we named the engine; Spark versions cover every mode. It also draws two graphs per variant:
+`<variant>.engines.png` (a task × engine heatmap) and `<variant>.spark_versions.png`.
+A run can use more than one engine, so a task's engine shares can add up to more than
+100%. `Spark Structured Streaming` and `managed Spark` count as Spark. `STREAMING` is the
+tasks whose prompt asks for a streaming job (`STREAMING_TASKS`: `cc_fraud_streaming`
+and `agent_classification_streaming`); `BATCH` is the rest.
+
+```bash
+pip install -r requirements-dev.txt  # matplotlib
+python3 analyze_engines.py [--csv data/observations.csv] [--out analysis]
 ```
 
 ## Adding a task
