@@ -288,6 +288,11 @@ Rerun with the same `--out` to pick them up, or leave the exhausted model out wi
 `--models` or `--match`. The pause holds up every model, not just the one that ran
 out.
 
+Cortex is the exception (`SKIP_ON_QUOTA`): its quotas are stricter than a pause
+outlasts, so its first quota error skips the rest of its runs, unrecorded, while the
+other models go on without pausing. At the end the bakeoff lists the skipped runs and
+exits with code 75; rerun with the same `--out` once Cortex's quota is back.
+
 Only the CLI's own errors count: stderr, non-JSON stdout, an error `result` event, and
 Claude Code's `rate_limit` / `billing_error` on the message it stops with. Only a run
 that failed is checked, and the agent's own messages never are, so a fraud pipeline

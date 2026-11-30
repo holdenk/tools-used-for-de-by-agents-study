@@ -143,9 +143,10 @@ for ev in [init, {"type": "result", "is_error": False, "result": json.dumps(answ
 def fake_bin(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    fake = bin_dir / "claude"
-    fake.write_text(f"#!{sys.executable}\n{FAKE_CLAUDE}")
-    fake.chmod(0o755)
+    for cli in ("claude", "cortex"):  # both share FAKE_COUNTER, so FAKE_PLAN runs across their calls in order
+        fake = bin_dir / cli
+        fake.write_text(f"#!{sys.executable}\n{FAKE_CLAUDE}")
+        fake.chmod(0o755)
     return bin_dir
 
 
@@ -206,7 +207,7 @@ def test_blocked_runs_are_skipped_without_pausing(tmp_path: Path, fake_bin: Path
     assert p.returncode == ab.BLOCKED_EXIT, p.stderr
     assert calls(tmp_path) == 2 and "h, until " not in p.stdout and "OUT OF QUOTA" not in p.stdout
     assert p.stdout.count("ACCESS BLOCKED: ") == 1 and "ACCESS BLOCKED for 1 run(s), none of them recorded: claude ×1" in p.stdout
-    assert "DONE, apart from the blocked runs" in p.stdout
+    assert "DONE, apart from the skipped runs" in p.stdout
     [row] = recorded(tmp_path)  # the float run was blocked; the prefer run went through
     assert row["variant"] == "ask-prefer-spark+raincloud"
     assert len(shared_runs(tmp_path)) == 1
@@ -215,6 +216,30 @@ def test_blocked_runs_are_skipped_without_pausing(tmp_path: Path, fake_bin: Path
     assert p.returncode == 0, p.stderr
     assert calls(tmp_path) == 1 and p.stdout.count("skipping") == 1
     assert len(recorded(tmp_path)) == 2
+
+
+def test_cortex_out_of_quota_is_skipped_not_paused(tmp_path: Path, fake_bin: Path) -> None:
+    # runs go float/cortex, float/claude, prefer/cortex, prefer/claude; a pause would hang the test
+    p = bakeoff(tmp_path, fake_bin, "quota,ok", "--models", "cortex,claude", "--quota-wait", "1000")
+    assert p.returncode == ab.QUOTA_EXIT, p.stderr
+    assert calls(tmp_path) == 3 and "h, until " not in p.stdout  # the second cortex run never started
+    assert p.stdout.count("OUT OF QUOTA") == 1 and "giving up" not in p.stdout
+    assert "skipping the rest of cortex's runs instead of pausing" in p.stdout
+    assert "cortex is out of quota, skipping" in p.stdout
+    assert "SKIPPED, out of quota: 2 run(s), none of them recorded: cortex ×2" in p.stdout
+    assert {row["model"] for row in recorded(tmp_path)} == {"claude"} and len(recorded(tmp_path)) == 2
+
+    p = bakeoff(tmp_path, fake_bin, "ok", "--models", "cortex,claude")
+    assert p.returncode == 0, p.stderr
+    assert calls(tmp_path) == 2 and len(recorded(tmp_path)) == 4
+
+
+def test_cortex_skip_outranks_a_block_in_the_exit_code(tmp_path: Path, fake_bin: Path) -> None:
+    # float/cortex runs out of quota, float/claude is blocked, prefer/cortex is skipped, prefer/claude goes through
+    p = bakeoff(tmp_path, fake_bin, "quota,blocked,ok", "--models", "cortex,claude", "--quota-wait", "1000")
+    assert p.returncode == ab.QUOTA_EXIT, p.stderr  # a rerun later picks up both
+    assert "ACCESS BLOCKED for 1 run(s)" in p.stdout and "SKIPPED, out of quota: 2 run(s)" in p.stdout
+    assert "DONE, apart from the skipped runs" in p.stdout and len(recorded(tmp_path)) == 1
 
 
 def test_quota_error_then_a_hang_until_the_timeout(tmp_path: Path, fake_bin: Path,

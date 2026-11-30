@@ -20,9 +20,10 @@ restores from, so no (task, variant, model, repeat) runs twice.
 
 A run that stops because the agent CLI is out of quota is logged but never recorded,
 so a rerun redoes it. The bakeoff pauses (--quota-wait, 24h) and retries that run, up to
---quota-retries (10) times, then stops with exit code 75. A run whose access is blocked
-(a gateway or org policy, or a failed login) isn't recorded either; the bakeoff goes on
-without pausing and exits with code 77.
+--quota-retries (10) times, then stops with exit code 75. Cortex doesn't pause: its
+first quota error skips the rest of its runs, and the bakeoff goes on and exits with
+code 75. A run whose access is blocked (a gateway or org policy, or a failed login)
+isn't recorded either; the bakeoff goes on without pausing and exits with code 77.
 
 A task is just a prompt file: prompts/<task>.md, with a `{tooling}` line the mode
 fills in and an optional `prefer: Tool, Tool` front-matter header.
@@ -592,6 +593,8 @@ BLOCKED_RX = re.compile(
     r"|authentication (?:failed|error)|oauth token (?:has been )?(?:revoked|expired)", re.I)
 QUOTA_EXIT = 75  # EX_TEMPFAIL from sysexits.h: try again later
 BLOCKED_EXIT = 77  # EX_NOPERM from sysexits.h: permission denied
+# stricter quotas than a pause outlasts: on the first quota error, skip the model's remaining runs instead of pausing
+SKIP_ON_QUOTA = ("cortex",)
 
 
 class RunNotRecorded(Exception):
@@ -670,8 +673,9 @@ def run_with_quota_retries(attempt: Callable[[], Result], header: str, retries: 
             print(f"    {clock()}: OUT OF QUOTA: {e}", flush=True)
             print("    not recorded, so a rerun with the same --out will redo this run", flush=True)
             if n == retries:
-                print(f"    still out of quota after {retries} quota retr{'y' if retries == 1 else 'ies'}; "
-                      "giving up", flush=True)
+                if retries:
+                    print(f"    still out of quota after {retries} quota retr{'y' if retries == 1 else 'ies'}; "
+                          "giving up", flush=True)
                 return None
             print(f"    pausing {wait_hours:g}h, until {clock(time.time() + wait_hours * 3600)}, "
                   f"then quota retry {n + 1} of {retries}", flush=True)
@@ -1251,7 +1255,8 @@ def main() -> int:
                          "(default %(default)g). Quota-stopped runs are never recorded, so a rerun redoes them")
     ap.add_argument("--quota-retries", type=int, default=10,
                     help="how many times to pause and retry a run that keeps hitting the quota before stopping "
-                         "with exit code 75 (default %(default)s; 0 stops at the first quota error)")
+                         "with exit code 75 (default %(default)s; 0 stops at the first quota error). Cortex "
+                         "never pauses: its first quota error skips the rest of its runs")
     ap.add_argument("--repeats", type=int, default=3,
                     help="runs per (task, variant, model) (default %(default)s), to measure how consistent each "
                          "model's choices are. "
@@ -1313,20 +1318,31 @@ def main() -> int:
     out_of_quota: str | None = None  # the model we gave up on, and how many runs that left undone
     left = 0
     blocked: Counter[str] = Counter()  # model -> runs skipped because its access was blocked
+    quota_skipped: Counter[str] = Counter()  # SKIP_ON_QUOTA model -> runs skipped once it ran out of quota
     for i, (run, m, rep) in enumerate(todo, 1):
         key = (run["task"], run["variant"], m, rep)
         label = f"{run['task']} / {run['variant']} / {m}" + (f" #{rep}" if rep > 1 else "")
         if key in done:
             print(f"[{i}/{len(todo)}] {label} already in {tally}, skipping", flush=True)
             continue
+        if quota_skipped[m]:
+            quota_skipped[m] += 1
+            print(f"[{i}/{len(todo)}] {label}: {m} is out of quota, skipping", flush=True)
+            continue
+        skip_on_quota = m in SKIP_ON_QUOTA
         try:
             maybe = run_with_quota_retries(functools.partial(run_one, run, m, root, a.timeout, rep),
-                                           f"[{i}/{len(todo)}] {label}", a.quota_retries, a.quota_wait)
+                                           f"[{i}/{len(todo)}] {label}",
+                                           0 if skip_on_quota else a.quota_retries, a.quota_wait)
         except AccessBlocked as e:  # waiting won't fix it, so don't: skip this run and go on
             blocked[m] += 1
             print(f"    {clock()}: ACCESS BLOCKED: {e}", flush=True)
             print("    not recorded, so a rerun with the same --out will redo this run once access is fixed; "
                   "going on without pausing", flush=True)
+            continue
+        if maybe is None and skip_on_quota:
+            quota_skipped[m] += 1
+            print(f"    skipping the rest of {m}'s runs instead of pausing; the other models go on", flush=True)
             continue
         if maybe is None:
             out_of_quota = m
@@ -1354,13 +1370,17 @@ def main() -> int:
               + ", ".join(f"{m} ×{n}" for m, n in blocked.most_common())
               + ". Fix access (an AI gateway or org policy, or the CLI's login), then rerun with the same --out to "
                 "pick them up.", flush=True)
+    if quota_skipped:
+        print(f"\nSKIPPED, out of quota: {sum(quota_skipped.values())} run(s), none of them recorded: "
+              + ", ".join(f"{m} ×{n}" for m, n in quota_skipped.most_common())
+              + ". Rerun with the same --out once their quota is back to pick them up.", flush=True)
     if out_of_quota:
         print(f"\nSTOPPED, out of quota: {left} run(s) not done, none of them recorded. Rerun with the same --out "
               f"to pick them up, or leave {out_of_quota} out with --models or --match. {root}/report.md has the "
               f"{len(results)} run(s) so far.", flush=True)
         return QUOTA_EXIT
-    print(f"\nDONE{', apart from the blocked runs' if blocked else ''}. {root}/report.md")
-    return BLOCKED_EXIT if blocked else 0
+    print(f"\nDONE{', apart from the skipped runs' if blocked or quota_skipped else ''}. {root}/report.md")
+    return QUOTA_EXIT if quota_skipped else BLOCKED_EXIT if blocked else 0
 
 
 if __name__ == "__main__":
