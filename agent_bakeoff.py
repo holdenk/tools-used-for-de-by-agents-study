@@ -733,13 +733,10 @@ def schedule(jobs: Iterable[Job], start: Callable[[Job], Result], slots: dict[st
                 try:
                     yield job, "ok", fut.result()
                 except AccessBlocked as e:  # waiting won't fix it, so don't: skip this run and go on
-                    log(f"{job.header}: {clock()}: ACCESS BLOCKED: {e}")
-                    log(f"{job.header}: not recorded, so a rerun with the same --out will redo this run once "
-                        "access is fixed; going on without pausing")
+                    log(f"{job.header}: {clock()}: ACCESS BLOCKED, not recorded, going on without pausing: {e}")
                     yield job, "blocked", None
                 except QuotaExhausted as e:
-                    log(f"{job.header}: {clock()}: OUT OF QUOTA: {e}")
-                    log(f"{job.header}: not recorded, so a rerun with the same --out will redo this run")
+                    log(f"{job.header}: {clock()}: OUT OF QUOTA, not recorded: {e}")
                     n = tries[job.header]
                     if job.model in SKIP_ON_QUOTA:
                         if job.model not in skipping:
@@ -841,18 +838,20 @@ def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Res
     prompt = run["prompt"]
     t0 = time.time()
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))  # for version lag vs releases at run time
-    # the agent works in a temp dir, away from the other runs; cleaned up even when it leaves read-only dirs
+    # outside --out, so the agent can't read other models' finished runs; cleaned up even when it leaves
+    # read-only dirs
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         cmd = extra_cmd(model, prompt) if is_extra(model) else [
             "agent", "-p", "--yolo", "--trust", "--model", model, "--output-format", "stream-json",
             "--workspace", tmp, prompt]
         stream, err, code = agent(cmd, tmp, timeout)
         wall_s = round(time.time() - t0)
-        try:  # a copy, not a move: /tmp is often another filesystem
+        try:
             shutil.copytree(tmp, wd, symlinks=True, dirs_exist_ok=True)
         except shutil.Error as e:  # copies what it can, then lists what it couldn't (a FIFO, say)
             print(f"    warning: not copied to {wd}: {', '.join(Path(src).name for src, _, _ in e.args[0])}",
                   file=sys.stderr, flush=True)
+        wd.chmod(0o755)  # not the temp dir's 0700
     # stderr too: a CLI can report a quota error, then hang until the timeout
     status = "TIMEOUT" if code is None else f"exit {code}"
     stream_file = wd.parent / f"{wd.name}.stream.jsonl"

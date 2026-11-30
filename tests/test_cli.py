@@ -103,6 +103,7 @@ def test_build_runs_go_in_parallel_each_in_its_own_temp_dir(tmp_path: Path) -> N
     runs = out / "raincloud_air_quality_small" / "float"
     built = {(runs / name / "built_in.txt").read_text() for name in ("claude", "claude.rep2", "claude.rep3")}
     assert built == {str(cwd) for cwd in cwds}  # each run's files landed in its own dir
+    assert {(runs / name).stat().st_mode & 0o777 for name in ("claude", "claude.rep2", "claude.rep3")} == {0o755}
     results = json.loads((out / "results.json").read_text())
     assert [r["status"] for r in results] == ["exit 0"] * 3  # all three met, so they ran at once
     assert all(r["libraries"] == ["DuckDB"] and r["files"] == 2 for r in results)  # inspected the copy in --out

@@ -277,7 +277,8 @@ python3 agent_bakeoff.py --out bakeoff-ask --style ask --mode float --repeats 20
   Tallies from before tasks and modes existed load as `poi_s2 / legacy` (the old
   "Spark preferred" POI prompt).
 - Runs go in parallel: up to 20 ask runs (`--ask-jobs N`) and 10 build runs
-  (`--build-jobs N`) at once, started in plan order, so repeat 1 still goes first.
+  (`--build-jobs N`) at once. Each style starts its runs in plan order, so repeat 1
+  still goes first.
   Each agent works in its own temp dir (`$TMPDIR`), copied into
   `<out>/<task>/<variant>/<model>/` when it's done, so it doesn't sit next to other
   models' runs. That's isolation, not a sandbox: a `--yolo` agent can still look

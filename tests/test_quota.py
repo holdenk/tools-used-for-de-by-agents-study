@@ -381,7 +381,7 @@ def test_blocked_runs_are_skipped_without_pausing(tmp_path: Path, fake_bin: Path
     p = bakeoff(tmp_path, fake_bin, "blocked,ok", "--quota-wait", "1000")
     assert p.returncode == ab.BLOCKED_EXIT, p.stderr
     assert calls(tmp_path) == 2 and "h, until " not in p.stdout and "OUT OF QUOTA" not in p.stdout
-    assert p.stdout.count("ACCESS BLOCKED: ") == 1 and "ACCESS BLOCKED for 1 run(s), none of them recorded: claude ×1" in p.stdout
+    assert p.stdout.count("ACCESS BLOCKED, not recorded") == 1 and "ACCESS BLOCKED for 1 run(s), none of them recorded: claude ×1" in p.stdout
     assert "DONE, apart from the skipped runs" in p.stdout
     [row] = recorded(tmp_path)  # the float run was blocked; the prefer run went through
     assert row["variant"] == "ask-prefer-spark+raincloud"
