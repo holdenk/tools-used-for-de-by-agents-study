@@ -1,6 +1,9 @@
 """Engine and Spark-version summary over the shared observations CSV."""
 import csv
+import statistics
 from pathlib import Path
+
+import pytest
 
 import analyze_engines as ae
 
@@ -92,6 +95,62 @@ def test_version_order() -> None:
 
 def test_spark_line() -> None:
     assert [ae.spark_line(v) for v in ("3.5.3", "==3.5.*", ">=4.0.1,<5", ae.UNPINNED)] == ["3.5", "3.5", "4.0", ae.UNPINNED]
+
+
+def run(variant: str, model: str, libs: set[str], spark: str | None = None, task: str = "t") -> ae.Run:
+    engines = frozenset({ae.ENGINES[lib] for lib in libs if lib in ae.ENGINES} or {ae.NO_ENGINE})
+    return ae.Run(variant, task, True, engines, spark, model, "ask" if variant.startswith("ask-") else "build",
+                  frozenset(libs))
+
+
+PAIRED = [
+    run("ask-float", "m1", {"Spark", "Kafka"}, "3.5.3"), run("ask-float", "m1", {"Flink", "Kafka"}),
+    run("float", "m1", {"Spark", "Kafka", "pyarrow"}, "3.5.1"),
+    run("ask-float", "m2", {"Spark"}, "4.0.1"), run("float", "m2", {"Spark"}, "4.0.1"),
+    run("ask-float", "m3", {"Spark"}, "4.0.1"),  # no build run: left out
+]
+
+
+def test_similarity_pairs_ask_and_build_runs_of_the_same_model() -> None:
+    sims = {(s.task, s.model): s for s in ae.similarity(ae.matched(PAIRED))}
+    assert list(sims) == [(ae.ALL, ae.ALL), ("t", ae.ALL), ("t", "m1"), ("t", "m2")]
+    m1 = sims["t", "m1"]  # pairs: (Spark+Kafka, Spark+Kafka+pyarrow) and (Flink+Kafka, the same build)
+    assert (m1.ask_runs, m1.build_runs, m1.same_engines, m1.libs_jaccard) == (2, 1, 0.5, round((2 / 3 + 1 / 4) / 2, 4))
+    assert (m1.spark_pairs, m1.same_spark_version, m1.same_spark_line, m1.spark_line_r) == (1, 0.0, 1.0, None)
+    assert m1.libs_r is None  # one model's shares are all 0 or 1
+    t = sims["t", ae.ALL]
+    assert (t.same_engines, t.libs_jaccard) == (round(2 / 3, 4), round((2 / 3 + 1 / 4 + 1) / 3, 4))
+    assert (t.spark_pairs, t.same_spark_version, t.same_spark_line) == (2, 0.5, 1.0)
+    assert t.spark_line_r == 1.0  # m1 on 3.5 both ways, m2 on 4.0
+    # Spark, Kafka, Flink, pyarrow: in 2/3, 2/3, 1/3 and none of the ask runs; all, half, none and half of the build
+    assert t.libs_r == round(statistics.correlation([2 / 3, 2 / 3, 1 / 3, 0], [1, 0.5, 0, 0.5]), 4)
+    assert sims[ae.ALL, ae.ALL][3:] == t[3:]  # one task
+
+
+def test_prefer_mode_engines_dont_count() -> None:
+    told = [r._replace(variant=r.variant.replace("float", "prefer-spark"), floating=False) for r in PAIRED]
+    assert {s.same_engines for s in ae.similarity(ae.matched(told))} == {None}
+
+
+def test_r_needs_two_points_with_spread() -> None:
+    assert ae.pearson([(1.0, 2.0)]) is None and ae.pearson([(1.0, 2.0), (1.0, 3.0)]) is None
+    assert ae.pearson([(1.0, 2.0), (2.0, 4.0)]) == 1.0
+
+
+def test_cli_compares_ask_and_build(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with (tmp_path / "obs.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([*HEADER, "model", "style"])
+        for i, r in enumerate(PAIRED):
+            w.writerow([i, r.variant, "float", r.task, "1", "run", "spark_version", "", r.spark or "", r.model, r.style])
+            w.writerows([i, r.variant, "float", r.task, "1", "library", lib, "", "1", r.model, r.style] for lib in r.libs)
+    assert ae.main(["--csv", str(tmp_path / "obs.csv"), "--out", str(tmp_path / "out")]) == 0
+    assert "ask vs build, float: 2 model(s), 2 build / 3 ask runs: same engines 67%" in capsys.readouterr().out
+    with (tmp_path / "out" / "ask_vs_build.csv").open(newline="") as f:
+        assert [(r["task"], r["model"]) for r in csv.DictReader(f)] == [
+            (ae.ALL, ae.ALL), ("t", ae.ALL), ("t", "m1"), ("t", "m2")]
+    assert {"float.matched-ask.engines.png", "float.matched-build.engines.png", "float.matched-ask.spark_versions.png",
+            "float.matched-build.spark_versions.png"} <= {p.name for p in (tmp_path / "out").iterdir()}
 
 
 def test_cli_writes_summary_and_graphs(tmp_path: Path) -> None:

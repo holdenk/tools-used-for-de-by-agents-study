@@ -201,6 +201,21 @@ tasks whose prompt asks for a streaming job (`STREAMING_TASKS`: `cc_fraud_stream
 `agent_classification_streaming`, and `pet_video_dual_classification`, which is streaming
 plus batch); `BATCH` is the rest.
 
+Ask vs build: where a model has both an ask and a build run of the same task and variant
+(`ask-float` pairs with `float`), `analysis/ask_vs_build.csv` says how alike they are, per
+model, per task and over all tasks. Over every (ask run, build run) pair: the share that
+picked the same engines (float mode only), the mean Jaccard similarity of their library
+sets, and among pairs that both pinned Spark, the share on the same version and on the
+same line. On the pooled rows, `libs_r` is the Pearson r, over libraries, of the share of
+ask runs using each vs of build runs (one model's few runs make every share 0 or 1, so
+per model it's blank). `spark_line_r` is the r of the mean Spark line, ask vs build, over
+(task, model), with lines ranked so 3.5 → 4.0 is one step like 4.0 → 4.1. An ask answer
+names infrastructure a build rarely shows (Kubernetes, S3), which keeps the Jaccard low.
+Those runs also get graphs per style, `<variant>.matched-ask.*` and
+`<variant>.matched-build.*`, with the same columns and colours so they line up. Build runs
+from before each agent got its own temp dir could see the run before theirs, and some
+copied it (identical pins, one model after the next), so they aren't independent.
+
 ```bash
 pip install -r requirements-dev.txt  # matplotlib
 python3 analyze_engines.py [--csv data/observations.csv] [--out analysis]
