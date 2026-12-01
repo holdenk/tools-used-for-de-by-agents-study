@@ -153,7 +153,7 @@ folders with the same name, such as every machine's default `bakeoff`, so
 
 | kind | name | version | value |
 |---|---|---|---|
-| `run` | `wall_s`, `api_ms`, `cost_usd`, `files`, `spark_version` | | the number |
+| `run` | `wall_s`, `api_ms`, `cost_usd`, `files`, `spark_version` (in ask runs recorded before the Spark-version fix, maybe an add-on's version; see below) | | the number |
 | `usage` | token counter, e.g. `output_tokens` | | the count |
 | `language` | e.g. `Python` | version, if the run gave one | LOC (build style) |
 | `library` | `LIBS` label, e.g. `Spark` | version we found | `1` |
@@ -216,9 +216,20 @@ Those runs also get graphs per style, `<variant>.matched-ask.*` and
 from before each agent got its own temp dir could see the run before theirs, and some
 copied it (identical pins, one model after the next), so they aren't independent.
 
+Impossible versions: the `spark_release` rows check each exact Spark pin against
+`data/spark_releases.csv` (every release in the [Apache archive](https://archive.apache.org/dist/spark/),
+dated by when it landed there, which is a few days before the announcement since 1.0 and
+meaningless before; `--refresh-releases` rewrites it) and say whether it was
+`released` when the run started, `not yet released`, or `never released`. Ranges and bare
+lines (`>=3.5`, `3.5`) count as `range`. For ask runs the Spark version comes from the
+stored answer components, not the recorded `spark_version`: before the fix, an add-on that
+names Spark (Kubeflow Spark Operator 2.1.1, iceberg-spark-runtime 1.10.0) could supply it.
+Ask agents can search the web (`agent_tool` rows), so a pin newer than a model's training
+data doesn't mean the model knew it.
+
 ```bash
 pip install -r requirements-dev.txt  # matplotlib
-python3 analyze_engines.py [--csv data/observations.csv] [--out analysis]
+python3 analyze_engines.py [--csv data/observations.csv] [--out analysis] [--refresh-releases]
 ```
 
 ## Adding a task

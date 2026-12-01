@@ -1,6 +1,8 @@
 """Engine and Spark-version summary over the shared observations CSV."""
 import csv
+import io
 import statistics
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,60 @@ def test_version_order() -> None:
 
 def test_spark_line() -> None:
     assert [ae.spark_line(v) for v in ("3.5.3", "==3.5.*", ">=4.0.1,<5", ae.UNPINNED)] == ["3.5", "3.5", "4.0", ae.UNPINNED]
+
+
+RELEASES = {"3.5.3": "2024-09-24", "4.3.0": "2026-10-30"}
+
+
+@pytest.mark.parametrize(("version", "want"), [
+    ("3.5.3", ae.RELEASED), ("==3.5.3", ae.RELEASED), ("4.3.0", ae.FUTURE), ("3.5.99", ae.NEVER),
+    ("2.1.1", ae.NEVER), (">=3.5,<4", ae.RANGE), ("~=3.5.3", ae.RANGE), ("3.5", ae.RANGE),
+])
+def test_release(version: str, want: str) -> None:
+    assert ae.release(version, "2026-10-01T10:00:00Z", RELEASES) == want
+
+
+def test_parse_releases() -> None:
+    html = ('<a href="spark-0.8.0-incubating/">spark-0.8.0-incubating/</a>   2014-05-26 19:49  -\n'
+            '<a href="spark-4.2.0-preview1/">spark-4.2.0-preview1/</a>   2026-01-12 02:12  -\n'
+            '<a href="spark-4.3.0/">spark-4.3.0/</a>   2026-10-30 15:42  -\n<a href="KEYS">KEYS</a>  2026-11-01 01:00\n')
+    assert ae.parse_releases(html) == {"0.8.0": "2014-05-26", "4.2.0-preview1": "2026-01-12", "4.3.0": "2026-10-30"}
+
+
+def test_a_refresh_that_finds_nothing_keeps_the_old_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "rel.csv").write_text("version,date\n3.5.3,2024-09-24\n")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"<html>moved</html>"))
+    with pytest.raises(SystemExit):
+        ae.main(["--refresh-releases", "--releases", str(tmp_path / "rel.csv"), "--csv", str(tmp_path / "none.csv")])
+    assert ae.load_releases(tmp_path / "rel.csv") == {"3.5.3": "2024-09-24"}
+
+
+def test_impossible_versions_from_the_answer_not_the_recorded_pin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    head = [*HEADER, "style", "started"]
+    rows = [  # an old ask run: the recorded pin was the operator's 2.1.1; the answer says Spark 4.3.0, out after the run
+        ["a", "ask-float", "float", "t", "1", "run", "spark_version", "", "2.1.1", "ask", "2026-10-01T00:00:00Z"],
+        ["a", "ask-float", "float", "t", "1", "library", "Spark", "", "1", "ask", "2026-10-01T00:00:00Z"],
+        ["a", "ask-float", "float", "t", "1", "answer_component", "Kubeflow Spark Operator", "2.1.1", "", "ask",
+         "2026-10-01T00:00:00Z"],
+        ["a", "ask-float", "float", "t", "1", "answer_component", "Apache Spark", "4.3.0", "", "ask", "2026-10-01T00:00:00Z"],
+        ["b", "float", "float", "t", "1", "run", "spark_version", "", "3.5.3", "build", "2026-10-01T00:00:00Z"],
+        ["b", "float", "float", "t", "1", "library", "Spark", "", "1", "build", "2026-10-01T00:00:00Z"],
+    ]
+    with (tmp_path / "obs.csv").open("w", newline="") as f:
+        csv.writer(f).writerows([head, *rows])
+    with (tmp_path / "rel.csv").open("w", newline="") as f:
+        csv.writer(f).writerows([("version", "date"), *RELEASES.items()])
+    assert [r.spark for r in ae.load_runs(tmp_path / "obs.csv")] == ["4.3.0", "3.5.3"]
+    assert ae.main(["--csv", str(tmp_path / "obs.csv"), "--out", str(tmp_path / "out"),
+                    "--releases", str(tmp_path / "rel.csv")]) == 0
+    out = capsys.readouterr().out
+    assert "impossible Spark versions, ask-float: 0 never released, 1 not yet released when the run started, of 1" in out
+    assert "impossible Spark versions, float: 0 never released, 0 not yet released when the run started, of 1" in out
+    assert out.count("impossible Spark versions") == 2  # not the .matched- copies
+    with (tmp_path / "out" / "summary.csv").open(newline="") as f:
+        assert {(r["variant"], r["value"]) for r in csv.DictReader(f) if r["metric"] == "spark_release"
+                and r["task"] == ae.ALL and ".matched-" not in r["variant"]} == {
+            ("ask-float", ae.FUTURE), ("float", ae.RELEASED)}
 
 
 def run(variant: str, model: str, libs: set[str], spark: str | None = None, task: str = "t") -> ae.Run:

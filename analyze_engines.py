@@ -3,7 +3,8 @@
 
 Reads the shared observations CSV and writes <out>/summary.csv, plus per variant <out>/<variant>.engines.png
 and <out>/<variant>.spark_versions.png, and <out>/ask_vs_build.csv for the models with runs in both styles
-(graphed per style as <variant>.matched-ask / .matched-build). Only ok runs count. Engine shares are float mode only: in prefer mode
+(graphed per style as <variant>.matched-ask / .matched-build). summary.csv's spark_release rows check each exact
+Spark pin against data/spark_releases.csv: released, not yet released when the run started, or never. Only ok runs count. Engine shares are float mode only: in prefer mode
 we told the agent which engine to use. A run can use several engines (Spark + DuckDB), so a task's engine
 shares can add up to more than 100%.
 """
@@ -11,6 +12,7 @@ import argparse
 import csv
 import re
 import statistics
+import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -20,9 +22,13 @@ from matplotlib import colormaps
 from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
 
-from agent_bakeoff import SHARED_CSV, jaccard
+from agent_bakeoff import SHARED_CSV, inspect_answer, jaccard
 
 csv.field_size_limit(2**31 - 1)  # the shared CSV keeps whole responses
+
+RELEASES = Path(__file__).parent / "data" / "spark_releases.csv"
+ARCHIVE = "https://archive.apache.org/dist/spark/"  # dates are when a release landed there, close enough since 1.0
+RELEASED, FUTURE, NEVER, RANGE = "released", "not yet released", "never released", "range"
 
 # compute-engine labels from LIBS in agent_bakeoff.py, folded into the engine they mean
 ENGINES = {"Spark Structured Streaming": "Spark", "managed Spark": "Spark"} | {e: e for e in (
@@ -45,6 +51,7 @@ class Run(NamedTuple):
     model: str = ""
     style: str = ""  # ask | build
     libs: frozenset[str] = frozenset()  # every library label, engines or not
+    started: str = ""  # ISO timestamp
 
 
 class Similarity(NamedTuple):
@@ -66,33 +73,60 @@ class Similarity(NamedTuple):
 class Row(NamedTuple):
     variant: str
     task: str
-    metric: str  # engine (float mode only) | spark_line (major.minor) | spark_version
+    metric: str  # engine (float mode only) | spark_line (major.minor) | spark_version | spark_release
     value: str
     runs: int
-    of: int  # engine: float runs in the group; spark_*: runs in the group that used Spark
+    of: int  # engine: float runs in the group; spark_line/_version: runs that used Spark; spark_release: that pinned it
     share: float
 
 
 def load_runs(path: Path) -> list[Run]:
-    meta: dict[str, tuple[str, str, bool, str, str]] = {}
+    meta: dict[str, tuple[str, str, bool, str, str, str]] = {}
     libs: defaultdict[str, set[str]] = defaultdict(set)
     spark: dict[str, str] = {}
+    comps: defaultdict[str, list[dict[str, str]]] = defaultdict(list)
     with path.open(newline="") as f:
         for r in csv.DictReader(f):
             if r["ok"] != "1":
                 continue
-            meta[r["run_id"]] = (r["variant"], r["task"], r["mode"] == "float", r.get("model", ""), r.get("style", ""))
+            meta[r["run_id"]] = (r["variant"], r["task"], r["mode"] == "float", r.get("model", ""), r.get("style", ""),
+                                 r.get("started", ""))
             if r["kind"] == "library":
                 libs[r["run_id"]].add(r["name"])
             elif r["kind"] == "run" and r["name"] == "spark_version":
                 spark[r["run_id"]] = r["value"]
+            elif r["kind"] == "answer_component":
+                comps[r["run_id"]].append({"name": r["name"], "version": r["version"]})
+    # ask runs recorded before the Spark-version fix have an add-on's version (Kubeflow Spark Operator 2.1.1)
+    spark |= {rid: inspect_answer({"components": cs})[2].get("Spark") or "" for rid, cs in comps.items()}
     runs = []
-    for rid, (variant, task, floating, model, style) in meta.items():
+    for rid, (variant, task, floating, model, style, started) in meta.items():
         engines = {ENGINES[lib] for lib in libs[rid] if lib in ENGINES}
         runs.append(Run(variant, task, floating, frozenset(engines or {NO_ENGINE}),
                         (spark.get(rid) or UNPINNED) if "Spark" in engines else None, model, style,
-                        frozenset(libs[rid])))
+                        frozenset(libs[rid]), started))
     return runs
+
+
+def parse_releases(html: str) -> dict[str, str]:
+    """The archive's directory listing -> {version: YYYY-MM-DD}."""
+    return {m[1]: m[2] for m in re.finditer(r'href="spark-(\d[^"/]*?)(?:-incubating)?/".*?(\d{4}-\d\d-\d\d)', html)}
+
+
+def load_releases(path: Path) -> dict[str, str]:
+    with path.open(newline="") as f:
+        return {r["version"]: r["date"] for r in csv.DictReader(f)}
+
+
+def release(version: str, started: str, releases: dict[str, str]) -> str:
+    """Whether a pinned version was a real Spark release when the run started. Only exact versions count."""
+    m = re.fullmatch(r"=*v?(\d+\.\d+\.\d+(?:-preview\d*)?)", version)
+    if not m:
+        return RANGE
+    date = releases.get(m[1])
+    if date is None:
+        return NEVER
+    return FUTURE if started and date > started[:10] else RELEASED
 
 
 def spark_line(version: str) -> str:
@@ -105,7 +139,7 @@ def version_key(version: str) -> tuple[bool, tuple[int, ...], str]:
     return version == UNPINNED, tuple(int(n) for n in re.findall(r"\d+", version)), version
 
 
-def summarize(runs: Iterable[Run]) -> list[Row]:
+def summarize(runs: Iterable[Run], releases: dict[str, str] | None = None) -> list[Row]:
     groups: defaultdict[tuple[str, str], list[Run]] = defaultdict(list)
     for run in runs:
         for task in (run.task, ALL, STREAMING if run.task in STREAMING_TASKS else BATCH):
@@ -115,9 +149,11 @@ def summarize(runs: Iterable[Run]) -> list[Row]:
     for (variant, task), group in sorted(groups.items(), key=lambda kv: (kv[0][0], order.get(kv[0][1], len(POOLS)), kv[0][1])):
         spark = [r.spark for r in group if r.spark]
         floating = [r for r in group if r.floating]
+        pinned = [] if releases is None else [release(v, r.started, releases) for r in group if (v := pin(r))]
         for metric, values, total in (("engine", [e for r in floating for e in r.engines], len(floating)),
                                       ("spark_line", [spark_line(v) for v in spark], len(spark)),
-                                      ("spark_version", spark, len(spark))):
+                                      ("spark_version", spark, len(spark)),
+                                      ("spark_release", pinned, len(pinned))):
             for value, n in sorted(Counter(values).items(), key=lambda kv: (-kv[1], kv[0])):
                 rows.append(Row(variant, task, metric, value, n, total, round(n / total, 4)))
     return rows
@@ -261,12 +297,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     p.add_argument("--csv", type=Path, default=Path(SHARED_CSV), help="shared observations CSV (default %(default)s)")
     p.add_argument("--out", type=Path, default=Path("analysis"), help="output dir (default %(default)s)")
+    p.add_argument("--releases", type=Path, default=RELEASES, help="Spark releases CSV (default %(default)s)")
+    p.add_argument("--refresh-releases", action="store_true", help=f"rewrite --releases from {ARCHIVE} first")
     args = p.parse_args(argv)
+    if args.refresh_releases:
+        with urllib.request.urlopen(ARCHIVE, timeout=60) as resp:
+            fresh = parse_releases(resp.read().decode())
+        if not fresh:  # an empty list would make every pin "never released"
+            p.error(f"no Spark releases found at {ARCHIVE}; left {args.releases} as it was")
+        with args.releases.open("w", newline="") as f:
+            csv.writer(f).writerows([("version", "date"), *fresh.items()])
+    releases = load_releases(args.releases)
     runs = load_runs(args.csv)
     pairs = matched(runs)
     # the runs with a counterpart in the other style, as their own variants, so their graphs compare like with like
     rows = summarize([*runs, *(r._replace(variant=f"{variant}.matched-{style}")
-                               for (_, variant, _), g in pairs.items() for style, rs in g.items() for r in rs)])
+                               for (_, variant, _), g in pairs.items() for style, rs in g.items() for r in rs)],
+                     releases)
     if not rows:
         p.error(f"no ok float runs or Spark runs in {args.csv}")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -281,6 +328,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                   f"library Jaccard {fmt(s.libs_jaccard, '.2f')} (r {fmt(s.libs_r, '.2f')}), same Spark version "
                   f"{fmt(s.same_spark_version, '.0%')} of {s.spark_pairs} pairs "
                   f"(line {fmt(s.same_spark_line, '.0%')}, r {fmt(s.spark_line_r, '.2f')})")
+    impossible: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for r in rows:
+        if r.metric == "spark_release" and r.task == ALL and ".matched-" not in r.variant:
+            impossible[r.variant][r.value] = r.runs
+    for variant, n in impossible.items():
+        print(f"impossible Spark versions, {variant}: {n[NEVER]} never released, {n[FUTURE]} not yet released "
+              f"when the run started, of {n.total()} pinned")
     for variant in sorted({r.variant for r in rows}):  # variant names are already filename-safe
         base, _, style = variant.partition(".matched-")
         both = [f"{base}.matched-{s}" for s in ("ask", "build")] if style else [variant]

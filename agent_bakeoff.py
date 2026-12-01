@@ -452,9 +452,23 @@ def split_component(c: dict[str, Any]) -> list[dict[str, Any]]:
     vers = re.split(r"\s*/\s*|\s*;\s*", str(c.get("version") or ""))
     if len(names) > 1 and len(names) == len(vers):
         return [{**c, "name": n, "version": v} for n, v in zip(names, vers, strict=True)]
+    if len(names) > 1 and is_spark(str(c["name"])):  # "Apache Spark / PySpark" at "4.0.1" is one thing
+        return [c]
     if len(names) > 1:  # several libraries, versions that don't pair up: keep the libraries, drop the versions
         return [{**c, "name": n, "version": ""} for n in names]
     return [c]
+
+
+# Spark itself, so 'Kubeflow Spark Operator' 2.1.1 or 'iceberg-spark-runtime-3.5_2.12' 1.10.0 isn't a Spark version
+SPARK_ITSELF = r"(?:apache[\s\-]+)?(?:py)?spark(?:\[[\w,\s]*\])?(?:[\s\-]+(?:sql|core|structured\s+streaming|runtime))?" \
+               r"(?:_2\.\d+)?|spark-(?:sql-kafka|hadoop-cloud)[\w.\-]*|org\.apache\.spark:spark-[\w.\-]+"
+
+
+def is_spark(name: str) -> bool:
+    """'Apache Spark (PySpark)', 'Apache Spark with PySpark', 'org.apache.spark:spark-sql_2.13': yes.
+    'delta-spark', 'apache/spark' (an image), 'Apache Spark / Delta Lake': no."""
+    parts = re.split(r"/|\s(?:with|and|\+)\s", re.sub(r"\([^)]*\)", "", name))
+    return all(re.fullmatch(SPARK_ITSELF, part.strip(), re.I) for part in parts)
 
 
 def answer_version(text: object) -> str | None:
@@ -506,7 +520,7 @@ def inspect_answer(ans: dict[str, Any]) -> AnswerFacts:
                 if re.search(rx, name, re.I) or re.search(rf"\b{re.escape(label)}\b", name, re.I)}
         libs |= hits
         for label in hits:
-            if ver:
+            if ver and (label not in ("Spark", "Spark Structured Streaming") or is_spark(name)):
                 candidates[label].append((len(hits), i, ver))
     # A component that hits several labels is usually a connector (spark-sql-kafka, flink-connector-kafka),
     # so for each label prefer a component that hits only that label, then the first one listed.

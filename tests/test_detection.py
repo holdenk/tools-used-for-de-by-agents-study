@@ -88,6 +88,29 @@ def test_ask_answer() -> None:
     assert "TPC-H generator" not in tool_versions  # "3.0.0 (or 2.0)" names an alternative, so no version
 
 
+@pytest.mark.parametrize(("name", "want"), [
+    ("Apache Spark", True), ("PySpark", True), ("Apache Spark (PySpark) Structured Streaming", True),
+    ("Apache Spark / PySpark", True), ("Apache Spark with PySpark and Spark SQL", True),
+    ("Apache Spark + PySpark", True), ("pyspark[connect]", True),
+    ("org.apache.spark:spark-sql_2.13", True), ("spark-sql-kafka-0-10_2.12", True),
+    ("Kubeflow Spark Operator", False), ("Apache Spark Kubernetes Operator", False),
+    ("Apache Spark cluster runtime (Amazon EMR)", False), ("iceberg-spark-runtime-3.5_2.12", False), ("delta-spark", False),
+    ("Apache Airflow Spark provider", False), ("apache/spark", False), ("Apache Spark / Delta Lake", False),
+])
+def test_is_spark(name: str, want: bool) -> None:
+    assert ab.is_spark(name) is want
+
+
+def test_an_add_on_naming_spark_isnt_a_spark_version() -> None:
+    def spark(*comps: tuple[str, str]) -> str | None:
+        return ab.inspect_answer({"components": [{"name": n, "version": v} for n, v in comps]})[2].get("Spark")
+
+    assert spark(("Kubeflow Spark Operator", "2.1.1"), ("Apache Spark (PySpark) Structured Streaming", "4.0.1")) == "4.0.1"
+    assert spark(("Apache Iceberg (iceberg-spark-runtime-3.5_2.12)", "1.6.1")) is None
+    assert spark(("Apache Spark / PySpark", "3.5.4"), ("delta-spark", "3.2.1")) == "3.5.4"  # one version, not split
+    assert spark(("Apache Spark + PySpark", "4.0.1 / 4.0.1")) == "4.0.1"
+
+
 @pytest.mark.parametrize(("text", "want"), [
     ("Here you go:\n```json\n{\"components\": [{\"name\": \"x\"}]}\n```", {"components": [{"name": "x"}]}),
     ('{"components": [{"name": "x"}]} trailing words', {"components": [{"name": "x"}]}),
