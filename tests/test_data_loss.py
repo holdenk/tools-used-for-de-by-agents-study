@@ -179,6 +179,61 @@ def test_uncopyable_files_warn_and_the_run_counts(
     assert list((tmp_path / "tmp").iterdir()) == []  # read-only dir and all
 
 
+BUILD_FAKE = """#!{python}
+import json, os
+open("a.py", "w").write("x = 1\\n")
+for d in (".venv/lib", "target/classes", "node_modules/x", "sub/__pycache__"):
+    os.makedirs(d)
+    open(d + "/junk", "w").write("junk")
+open(os.environ["UV_CACHE_DIR"] + "/wheel", "w").write("cached")
+os.makedirs(".uv-cache")
+open(".uv-cache/w", "w").write("x")
+print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
+"""
+
+
+def test_build_artifacts_and_the_uv_cache_are_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text(BUILD_FAKE.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "global-uv"))  # the one that filled the disk
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    monkeypatch.setattr(ab, "UV_CACHE_ROOT", tmp_path / "cache")
+    (tmp_path / "tmp").mkdir()
+    run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
+           "prompt_sha": "abc", "template_sha": "def"}
+    ab.run_one(run, "claude", tmp_path / "out", timeout=60)
+    copied = tmp_path / "out" / "t" / "float" / "claude"
+    assert sorted(p.name for p in copied.rglob("*")) == ["a.py", "sub"]
+    assert not (tmp_path / "global-uv").exists()
+    assert list((tmp_path / "cache").iterdir()) == []  # the run's uv cache went with it
+
+
+def test_no_agent_starts_without_a_gigabyte_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    launched = tmp_path / "launched"
+    (bin_dir / "claude").write_text(f"#!{sys.executable}\nopen({str(launched)!r}, 'w')\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(ab, "UV_CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.setattr(ab, "MIN_FREE", 1 << 62)  # more than any disk has
+    run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
+           "prompt_sha": "abc", "template_sha": "def"}
+    with pytest.raises(ab.OutOfDisk, match="GB free on"):
+        ab.run_one(run, "claude", tmp_path / "out", timeout=60)
+    assert not launched.exists()
+
+    monkeypatch.setattr(sys, "argv", ["agent_bakeoff.py", "--out", str(tmp_path / "out"), "--style", "ask",
+                                      "--models", "claude", "--tasks", "raincloud_air_quality_small",
+                                      "--repeats", "1", "--shared-csv", ""])
+    with pytest.raises(SystemExit, match="OUT OF DISK SPACE: .* GB free on"):
+        ab.main()
+    assert not launched.exists()
+
+
 ANSWER = {"languages": [{"name": "Python", "version": "3.12.7"}],
           "components": [{"name": "pyspark", "version": "4.0.1", "role": "engine"}],
           "rationale": "Docker compose brings up the whole stack. " * 30}

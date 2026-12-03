@@ -241,6 +241,9 @@ LIBS = {
 }
 SKIP = {".git", ".cursor", ".venv", "venv", "node_modules", "__pycache__", "target", ".pytest_cache",
         "build", "dist", "site-packages", ".bsp", ".idea", ".gradle"}  # build output + vendored deps
+# not kept: the disk filled up with them (a uv cache an agent put in its workspace, ~/.cache/uv at 48G)
+ARTIFACTS = (SKIP - {".git", ".cursor", ".idea"}) | {".uv-cache", ".cache"}
+UV_CACHE_ROOT = Path.home() / ".cache"  # /tmp is the small disk
 
 
 DEP_FILES = {"requirements.txt", "pyproject.toml", "build.sbt", "pom.xml", "build.gradle",
@@ -820,11 +823,11 @@ def kill_agents() -> None:
             kill(p)
 
 
-def agent(cmd: list[str], cwd: str, timeout: int) -> tuple[str, str, int | None]:
+def agent(cmd: list[str], cwd: str, timeout: int, env: dict[str, str] | None = None) -> tuple[str, str, int | None]:
     """subprocess.run with captured output and a timeout, but kill_agents can stop it: (stdout, stderr, exit code),
     or the output so far and None on a timeout. UTF-8 whatever the locale, a stray byte becoming U+FFFD."""
     with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
-                          errors="replace", start_new_session=True) as p:
+                          errors="replace", start_new_session=True, env=env) as p:
         with LIVE_LOCK:
             if STOPPING.is_set():
                 kill(p)
@@ -845,8 +848,26 @@ def agent(cmd: list[str], cwd: str, timeout: int) -> tuple[str, str, int | None]
                 LIVE.discard(p)
 
 
+class OutOfDisk(OSError):
+    pass
+
+
+MIN_FREE = 1 << 30  # bytes, on every disk a run writes to
+
+
+def check_disk(*dirs: Path) -> None:
+    for d in dict.fromkeys(dirs):
+        while not d.exists():  # --out may not exist yet
+            d = d.parent
+        free = shutil.disk_usage(d).free
+        if free < MIN_FREE:
+            raise OutOfDisk(f"{free / 2**30:.2f} GB free on {d}, need {MIN_FREE / 2**30:g} GB")
+
+
 def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Result:
     wd = root / run["task"] / run["variant"] / run_dir_name(model, rep)
+    check_disk(root, Path(tempfile.gettempdir()), UV_CACHE_ROOT)
+    UV_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(wd, ignore_errors=True)  # partial dir from a crashed run
     wd.parent.mkdir(parents=True, exist_ok=True)
     prompt = run["prompt"]
@@ -854,14 +875,15 @@ def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Res
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))  # for version lag vs releases at run time
     # outside --out, so the agent can't read other models' finished runs; cleaned up even when it leaves
     # read-only dirs
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
+            tempfile.TemporaryDirectory(prefix="bakeoff-uv-", dir=UV_CACHE_ROOT, ignore_cleanup_errors=True) as uv_cache:
         cmd = extra_cmd(model, prompt) if is_extra(model) else [
             "agent", "-p", "--yolo", "--trust", "--model", model, "--output-format", "stream-json",
             "--workspace", tmp, prompt]
-        stream, err, code = agent(cmd, tmp, timeout)
+        stream, err, code = agent(cmd, tmp, timeout, {**os.environ, "UV_CACHE_DIR": uv_cache})
         wall_s = round(time.time() - t0)
         try:
-            shutil.copytree(tmp, wd, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(tmp, wd, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*ARTIFACTS))
         except shutil.Error as e:  # copies what it can, then lists what it couldn't (a FIFO, say)
             print(f"    warning: not copied to {wd}: {', '.join(Path(src).name for src, _, _ in e.args[0])}",
                   file=sys.stderr, flush=True)
@@ -1511,6 +1533,8 @@ def main() -> int:
                 else:  # gave up, or never started because a model did
                     out_of_quota = out_of_quota or job.model
                     left += 1
+        except OutOfDisk as e:  # runs already going finished and are recorded; a rerun picks up the rest
+            sys.exit(f"OUT OF DISK SPACE: {e}. Free some space, then rerun with the same --out.")
         finally:
             if results:  # also repairs exports when a resumed run had nothing left to do
                 export()
