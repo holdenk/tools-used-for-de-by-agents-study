@@ -3,9 +3,12 @@ plus the repair of runs recorded when only a final message's last 600 characters
 import csv
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -167,16 +170,14 @@ def test_uncopyable_files_warn_and_the_run_counts(
     (bin_dir / "claude").write_text(ODD_FILES_FAKE.format(python=sys.executable))
     (bin_dir / "claude").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
-    (tmp_path / "tmp").mkdir()
     run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
            "prompt_sha": "abc", "template_sha": "def"}
     r = ab.run_one(run, "claude", tmp_path / "out", timeout=60)
-    assert r["status"] == "exit 0" and r["files"] == 2  # summarized the copy: a.py and ro/b.py
+    assert r["status"] == "exit 0" and r["files"] == 2  # a.py and ro/b.py
     copied = tmp_path / "out" / "t" / "float" / "claude"
     assert sorted(p.name for p in copied.iterdir()) == ["a.py", "link", "ro"]  # no FIFO; the dangling link stays one
     assert capsys.readouterr().err.endswith(f"warning: not copied to {copied}: pipe\n")
-    assert list((tmp_path / "tmp").iterdir()) == []  # read-only dir and all
+    assert list(ab.WORK_ROOT.iterdir()) == []  # read-only dir and all
 
 
 BUILD_FAKE = """#!{python}
@@ -188,27 +189,65 @@ for d in (".venv/lib", "target/classes", "node_modules/x", "sub/__pycache__"):
 open(os.environ["UV_CACHE_DIR"] + "/wheel", "w").write("cached")
 os.makedirs(".uv-cache")
 open(".uv-cache/w", "w").write("x")
+os.makedirs("env/lib")  # a virtualenv by any other name
+open("env/pyvenv.cfg", "w").write("home = /usr/bin\\n")
+os.makedirs("lakehouse_data/silver")
+open("lakehouse_data/silver/part-0.parquet", "wb").write(b"0" * 1_000_000)
+open("lakehouse_data/_SUCCESS", "w").write("")
+open("keep.bin", "wb").write(b"0" * 999_999)
+open("build", "w").write("#!/bin/sh\\n")  # a script, not a build dir
+os.makedirs(".git/objects")
+open(".git/HEAD", "w").write("ref: refs/heads/main\\n")
+open("tmpdir.txt", "w").write(os.environ["TMPDIR"])
+open(os.environ["TMPDIR"] + "/spill", "w").write("x")
+open("requirements.txt", "w").write("pyspark==4.0.1\\n")
+os.chmod("requirements.txt", 0)  # unreadable: not copied, but the run still counts
 print(json.dumps({{"type": "result", "is_error": False, "result": "ok"}}))
 """
 
 
-def test_build_artifacts_and_the_uv_cache_are_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_artifacts_caches_and_generated_data_are_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "claude").write_text(BUILD_FAKE.format(python=sys.executable))
     (bin_dir / "claude").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "global-uv"))  # the one that filled the disk
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
-    monkeypatch.setattr(ab, "UV_CACHE_ROOT", tmp_path / "cache")
-    (tmp_path / "tmp").mkdir()
+    (tmp_path / "global-uv").mkdir()  # the one that filled the disk
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "global-uv"))
     run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
            "prompt_sha": "abc", "template_sha": "def"}
-    ab.run_one(run, "claude", tmp_path / "out", timeout=60)
+    r = ab.run_one(run, "claude", tmp_path / "out", timeout=60)
     copied = tmp_path / "out" / "t" / "float" / "claude"
-    assert sorted(p.name for p in copied.rglob("*")) == ["a.py", "sub"]
-    assert not (tmp_path / "global-uv").exists()
-    assert list((tmp_path / "cache").iterdir()) == []  # the run's uv cache went with it
+    assert sorted(str(p.relative_to(copied)) for p in copied.rglob("*")) == [
+        "a.py", "build", "keep.bin", "lakehouse_data", "lakehouse_data/_SUCCESS", "lakehouse_data/silver", "sub",
+        "tmpdir.txt"]
+    assert r["status"] == "exit 0" and r["files"] == 4  # what's kept: a.py, _SUCCESS, keep.bin, tmpdir.txt
+    assert (copied / "tmpdir.txt").read_text().startswith(str(ab.WORK_ROOT))
+    assert list((tmp_path / "global-uv").iterdir()) == []
+    assert list(ab.WORK_ROOT.iterdir()) == []  # the run's uv cache and /tmp went with it
+
+
+def test_a_run_filling_the_disk_is_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir, pid = tmp_path / "bin", tmp_path / "pid"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text(f"#!/bin/sh\necho $$ > {pid}\nexec sleep 60\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def check_disk(*dirs: Path) -> None:  # fine when it starts, full once it's going
+        if pid.exists():
+            raise ab.OutOfDisk("0.00 GB free")
+    monkeypatch.setattr(ab, "check_disk", check_disk)
+    monkeypatch.setattr(ab, "DISK_POLL", 0.1)
+    run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
+           "prompt_sha": "abc", "template_sha": "def"}
+    t0 = time.monotonic()
+    with pytest.raises(ab.OutOfDisk):
+        ab.run_one(run, "claude", tmp_path / "out", timeout=60)
+    assert time.monotonic() - t0 < 30
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    assert list(ab.WORK_ROOT.iterdir()) == []
 
 
 def test_no_agent_starts_without_a_gigabyte_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,7 +257,6 @@ def test_no_agent_starts_without_a_gigabyte_free(tmp_path: Path, monkeypatch: py
     (bin_dir / "claude").write_text(f"#!{sys.executable}\nopen({str(launched)!r}, 'w')\n")
     (bin_dir / "claude").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(ab, "UV_CACHE_ROOT", tmp_path / "cache")
     monkeypatch.setattr(ab, "MIN_FREE", 1 << 62)  # more than any disk has
     run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
            "prompt_sha": "abc", "template_sha": "def"}
@@ -226,12 +264,120 @@ def test_no_agent_starts_without_a_gigabyte_free(tmp_path: Path, monkeypatch: py
         ab.run_one(run, "claude", tmp_path / "out", timeout=60)
     assert not launched.exists()
 
+    pruned: list[bool] = []
+    monkeypatch.setattr(ab, "prune_dead_runs", lambda: pruned.append(True))
     monkeypatch.setattr(sys, "argv", ["agent_bakeoff.py", "--out", str(tmp_path / "out"), "--style", "ask",
                                       "--models", "claude", "--tasks", "raincloud_air_quality_small",
-                                      "--repeats", "1", "--shared-csv", ""])
+                                      "--repeats", "1", "--shared-csv", "", "--no-sandbox"])
     with pytest.raises(SystemExit, match="OUT OF DISK SPACE: .* GB free on"):
         ab.main()
-    assert not launched.exists()
+    assert not launched.exists() and pruned  # after deleting what killed bakeoffs left, which may be the 21G
+
+
+@pytest.fixture
+def home_off_tmp(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A $HOME (and WORK_ROOT) outside /tmp: the sandbox swaps out /tmp, which would hide a write that leaked."""
+    # a TemporaryDirectory, as in run_one: pytest can't remove the mode 0 dirs overlayfs leaves
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as base:
+        home = Path(base) / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(ab, "WORK_ROOT", home / ".bakeoff-runs")
+        if why := ab.sandbox_error():
+            pytest.skip(f"no sandbox here: {why}")
+        yield home
+
+
+def test_the_sandbox_keeps_writes_in_the_run(home_off_tmp: Path) -> None:
+    home, runs, outside = home_off_tmp, home_off_tmp / ".bakeoff-runs", home_off_tmp.parent / "outside"
+    for d in (runs / "theirs", home / ".claude", home / ".snowboard" / "run", home / ".cache",
+              home / ".cursor" / "projects" / "an-earlier-run", outside):
+        d.mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / "settings.json").write_text("{}")
+    (home / ".claude.json").write_text("{}")
+    (home / ".cache" / "an-earlier-runs-wheel").write_text("")
+    (home / "elsewhere").symlink_to(outside)
+    (home / ".rnd").write_text("")
+    (home / ".rnd").chmod(0)  # root's, say: can't be copied
+    probe = REPO / f"sandbox-probe-{os.getpid()}"  # anywhere outside the run would do
+    connect = f"import socket; socket.socket(socket.AF_UNIX).connect('{home}/.snowboard/run/host.sock')"
+    with tempfile.TemporaryDirectory(dir=runs) as tmp, socket.socket(socket.AF_UNIX) as daemon:
+        scratch, work = Path(tmp), Path(tmp) / "work"
+        for d in (work, scratch / "tmp"):
+            d.mkdir()
+        script = f"""touch {probe}; touch /tmp/t; touch {work}/w; ls {REPO / 'prompts'} {runs} > {work}/seen
+mkdir -p ~/.npm/x ~/new; touch ~/elsewhere/x; find ~/.cache ~/.cursor/projects -mindepth 1 | wc -l > {work}/earlier
+echo hook > ~/.claude/settings.json && echo mcp > ~/.claude.json && cat ~/.claude/settings.json ~/.claude.json > {work}/wrote
+{sys.executable} -c "{connect}" && touch {work}/connected"""
+        daemon.bind(str(home / ".snowboard" / "run" / "host.sock"))
+        daemon.listen()
+        try:
+            subprocess.run(ab.sandbox(["sh", "-c", script], scratch, (REPO / "prompts", runs)), timeout=30)
+            assert not probe.exists()
+        finally:
+            probe.unlink(missing_ok=True)
+        assert (scratch / "tmp" / "t").exists() and (work / "w").exists()
+        assert (work / "seen").read_text() == f"{REPO / 'prompts'}:\n\n{runs}:\n{scratch.name}\n"  # --out, other runs
+        assert (work / "earlier").read_text().strip() == "0"  # caches and chats
+        assert not (home / ".npm").exists() and not (home / "new").exists()  # writes to ~ stay in the run...
+        assert list(outside.iterdir()) == []  # ...and a symlink out of it hits the read-only rest
+        assert (work / "wrote").read_text() == "hook\nmcp\n"
+        assert (home / ".claude" / "settings.json").read_text() == (home / ".claude.json").read_text() == "{}"  # ...all
+        assert (work / "connected").exists()  # hooks reach their daemon
+
+
+CONFINED_FAKE = """#!/bin/sh
+echo 'x = 1' > kept.py
+mkdir ~/leak
+sleep 300 &
+ls {out} | wc -l > out_seen
+ls {repo} | wc -l > repo_seen
+ls ~/.bakeoff-runs | wc -l > runs_seen
+echo '{{"type": "result", "is_error": false, "result": "ok"}}'
+"""
+
+
+def test_a_confined_run_sees_only_itself(home_off_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir, out = home_off_tmp / "bin", home_off_tmp / "out"
+    bin_dir.mkdir()
+    (out / "t" / "float" / "an-earlier-run").mkdir(parents=True)
+    (bin_dir / "claude").write_text(CONFINED_FAKE.format(out=out, repo=REPO))
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    run = {"task": "t", "variant": "float", "style": "build", "mode": "float", "preferred": [], "prompt": "hi",
+           "prompt_sha": "abc", "template_sha": "def"}
+    r = ab.run_one(run, "claude", out, timeout=60, confine=True)
+    copied = out / "t" / "float" / "claude"
+    assert r["status"] == "exit 0" and (copied / "kept.py").exists()  # not a TIMEOUT: the sleep died with it
+    assert [(copied / f).read_text().strip() for f in ("out_seen", "repo_seen", "runs_seen")] == ["0", "0", "1"]
+    assert not (home_off_tmp / "leak").exists()
+    assert list(ab.WORK_ROOT.iterdir()) == []
+
+
+def test_a_killed_bakeoffs_runs_are_deleted_and_a_live_ones_kept(tmp_path: Path) -> None:
+    p = subprocess.Popen(["true"])
+    p.wait()
+    dead, live, roots, unnamed = (ab.WORK_ROOT / f"bakeoff-{p.pid}-x", ab.WORK_ROOT / f"bakeoff-{os.getpid()}-y",
+                                  ab.WORK_ROOT / "bakeoff-1-w", ab.WORK_ROOT / "bakeoff-z")
+    for d in (dead / "layers" / "up" / "work" / "work", live / "work", roots / "work", unnamed / "work"):
+        d.mkdir(parents=True)
+    (dead / "data.parquet").write_bytes(b"0")
+    (dead / "yours").symlink_to(tmp_path)
+    tmp_path.chmod(0o750)
+    (dead / "layers" / "up" / "work" / "work").chmod(0)  # what overlayfs leaves
+    (dead / "layers").chmod(0o500)
+    ab.prune_dead_runs()
+    assert sorted(d.name for d in ab.WORK_ROOT.iterdir()) == sorted(d.name for d in (live, roots, unnamed))
+    assert tmp_path.stat().st_mode & 0o777 == 0o750
+
+
+def test_no_sandbox_no_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ab, "sandbox_error", lambda: "bwrap: No such file or directory")
+    monkeypatch.setattr(sys, "argv", ["agent_bakeoff.py", "--out", str(tmp_path / "out"), "--models", "claude",
+                                      "--tasks", "raincloud_air_quality_small", "--shared-csv", ""])
+    with pytest.raises(SystemExit, match=r"\(bwrap: No such file or directory\).*--no-sandbox"):
+        ab.main()
+    assert not (tmp_path / "out").exists()
 
 
 ANSWER = {"languages": [{"name": "Python", "version": "3.12.7"}],
@@ -247,7 +393,7 @@ def test_a_rerun_restores_old_truncated_finals_everywhere(tmp_path: Path) -> Non
     (bin_dir / "claude").chmod(0o755)
     out, shared = tmp_path / "out", tmp_path / "observations.csv"
     cmd = [sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(out), "--style", "ask", "--models", "claude",
-           "--tasks", "raincloud_air_quality_small", "--repeats", "1", "--shared-csv", str(shared)]
+           "--tasks", "raincloud_air_quality_small", "--repeats", "1", "--shared-csv", str(shared), "--no-sandbox"]
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
     whole = json.dumps(ANSWER)

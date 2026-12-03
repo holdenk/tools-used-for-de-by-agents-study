@@ -344,7 +344,7 @@ def bakeoff(tmp_path: Path, fake_bin: Path, plan: str, *args: str) -> subprocess
     cmd = [sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"), "--style", "ask",
            "--models", "claude", "--tasks", "raincloud_air_quality_small", "--repeats", "1", "--quota-wait", "0",
            "--ask-jobs", "1",  # FAKE_PLAN hands out outcomes in call order
-           "--shared-csv", str(tmp_path / "observations.csv"), *args]
+           "--shared-csv", str(tmp_path / "observations.csv"), "--no-sandbox", *args]
     return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)  # not 1000h if it pauses
 
 

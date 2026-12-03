@@ -305,10 +305,29 @@ python3 agent_bakeoff.py --out bakeoff-ask --style ask --mode float --repeats 20
 - Runs go in parallel: up to 20 ask runs (`--ask-jobs N`) and 10 build runs
   (`--build-jobs N`) at once. Each style starts its runs in plan order, so repeat 1
   still goes first.
-  Each agent works in its own temp dir (`$TMPDIR`), copied into
-  `<out>/<task>/<variant>/<model>/` when it's done, so it doesn't sit next to other
-  models' runs. That's isolation, not a sandbox: a `--yolo` agent can still look
-  around. More at once means more chance of a rate limit, which counts as out of quota
+  Each agent works in its own dir under `~/.bakeoff-runs/` (`/tmp` is often the small
+  disk), with its own `/tmp` and uv cache. When it's done the dir is copied into
+  `<out>/<task>/<variant>/<model>/`, minus build output, caches, virtualenvs, `.git` and
+  files of 1MB or more (generated data: one run left 21GB), then deleted. Its numbers
+  (`files`, `loc`, tools found) come from what's kept. A run won't
+  start with under 1GB free on `--out` or `~/.bakeoff-runs`, and one that gets there
+  is stopped; the bakeoff stops with OUT OF DISK SPACE once the runs going have
+  finished. A bakeoff killed outright (`kill -9`) leaves its runs' dirs; the next one
+  deletes them.
+  Agents run under bubblewrap (`bwrap`) with a `$HOME` and `/tmp` of their own: your
+  files show through (mounts in `~` don't), but whatever an agent writes in `~` (a
+  hook or MCP server for the CLIs, its chats, a new dir) goes with the run, and the
+  rest of the filesystem is read-only. Caches (`~/.cache`, `~/.m2`, `~/.ivy2`,
+  `~/.sbt`, `~/.npm`, `~/.gradle`, uv's) start empty, so builds download what they
+  need. `--out`, this repo, the other runs and the CLIs' earlier chats look empty, so
+  an agent can't copy an earlier answer. It's not a full
+  sandbox: agents can read the rest of the box (`~/.ssh` and the CLIs' tokens
+  included), use the network, write to `/dev/shm` (where some setups keep CLI logins),
+  connect to the sockets in `SOCKETS`, and run Docker, which is root if you're in the
+  `docker` group. No `bwrap` 0.11+ with unprivileged user namespaces, no run;
+  `--no-sandbox` runs agents unconfined, with only their `/tmp` and uv cache going
+  with the run.
+  More at once means more chance of a rate limit, which counts as out of quota
   (below). `wall_s` is the agent's own time, but agents sharing the box run slower, so
   it isn't comparable with serial runs. The tally is written after every run;
   `report.md` and `results.json` at most once a minute, and at the end. Ctrl-C or a

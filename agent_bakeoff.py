@@ -72,7 +72,8 @@ Task = tuple[list[str], str, str]  # (preferred tools, prompt body, template sha
 AnswerFacts = tuple[dict[str, int | None], list[str], dict[str, str], dict[str, str], dict[str, str]]
 T = TypeVar("T")
 
-PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+REPO_DIR = Path(__file__).resolve().parent
+PROMPTS_DIR = REPO_DIR / "prompts"
 LEGACY = "legacy"  # tally/results rows from before modes existed (old POI prompt: "Spark preferred")
 LEGACY_TASK = "poi_s2"
 MODES = ("float", "prefer")
@@ -241,9 +242,16 @@ LIBS = {
 }
 SKIP = {".git", ".cursor", ".venv", "venv", "node_modules", "__pycache__", "target", ".pytest_cache",
         "build", "dist", "site-packages", ".bsp", ".idea", ".gradle"}  # build output + vendored deps
-# not kept: the disk filled up with them (a uv cache an agent put in its workspace, ~/.cache/uv at 48G)
-ARTIFACTS = (SKIP - {".git", ".cursor", ".idea"}) | {".uv-cache", ".cache"}
-UV_CACHE_ROOT = Path.home() / ".cache"  # /tmp is the small disk
+# not kept: the disk filled up with them (a uv cache an agent put in its workspace, ~/.cache/uv at 48G). Nor .git:
+# leaving out just its big packs would break it
+ARTIFACTS = (SKIP - {".cursor", ".idea"}) | {".uv-cache", ".cache"}
+KEEP_UNDER = 1_000_000  # bytes; bigger files are generated data (21G of one run's lakehouse), not kept
+WORK_ROOT = Path.home() / ".bakeoff-runs"  # each run's workspace, /tmp and $HOME writes, gone with it; /tmp is small
+# empty per run: caches and chats show earlier runs' picks
+SCRATCH = (".cache", ".m2", ".ivy2", ".ivy2.5.2", ".sbt", ".npm", ".gradle", ".local/share/uv", ".cursor/projects",
+           ".cursor/chats", ".claude/projects")
+SHOW_THROUGH = (".cache/sfcli",)  # the claude wrapper's 125MB binary, else fetched every run
+SOCKETS = (".snowboard/run",)  # hooks talk to a daemon there, and an overlay refuses connections to a socket in it
 
 
 DEP_FILES = {"requirements.txt", "pyproject.toml", "build.sbt", "pom.xml", "build.gradle",
@@ -832,14 +840,20 @@ def agent(cmd: list[str], cwd: str, timeout: int, env: dict[str, str] | None = N
             if STOPPING.is_set():
                 kill(p)
             LIVE.add(p)
+        deadline = time.monotonic() + timeout
         try:
-            out, err = p.communicate(timeout=timeout)
-            return out, err, p.returncode
-        except subprocess.TimeoutExpired as e:  # its output so far, as bytes even in text mode
-            kill(p)
-            p.wait()
-            out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
-            return out, err, None
+            while True:
+                try:
+                    out, err = p.communicate(timeout=min(DISK_POLL, deadline - time.monotonic()))
+                    return out, err, p.returncode
+                except subprocess.TimeoutExpired as e:  # its output so far, as bytes even in text mode
+                    if time.monotonic() >= deadline:
+                        kill(p)
+                        p.wait()
+                        out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "")
+                                    for x in (e.stdout, e.stderr))
+                        return out, err, None
+                check_disk(Path(cwd))  # one run wrote 21G
         except BaseException:
             kill(p)
             raise
@@ -853,6 +867,7 @@ class OutOfDisk(OSError):
 
 
 MIN_FREE = 1 << 30  # bytes, on every disk a run writes to
+DISK_POLL = 10  # seconds between checks while an agent runs
 
 
 def check_disk(*dirs: Path) -> None:
@@ -864,41 +879,121 @@ def check_disk(*dirs: Path) -> None:
             raise OutOfDisk(f"{free / 2**30:.2f} GB free on {d}, need {MIN_FREE / 2**30:g} GB")
 
 
-def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1) -> Result:
+def prune_dead_runs() -> None:
+    """Delete run dirs a bakeoff killed outright left behind (it can't clean up after a kill -9); a live one's stay."""
+    for d in WORK_ROOT.glob("bakeoff-*-*"):  # bakeoff-<pid>-<random>
+        try:
+            os.kill(int(d.name.split("-")[1]), 0)
+        except ProcessLookupError:
+            for parent, dirs, _ in os.walk(d):  # overlayfs leaves mode 0 dirs, and agents read-only ones
+                for x in dirs:  # a symlink raises (Linux has no lchmod); a container's root-owned dir too
+                    with contextlib.suppress(OSError, NotImplementedError):
+                        os.chmod(os.path.join(parent, x), 0o700, follow_symlinks=False)
+            shutil.rmtree(d, ignore_errors=True)
+        except (ValueError, PermissionError):  # not a pid, or a live one someone else owns
+            pass
+
+
+def sandbox(cmd: list[str], scratch: Path, hide: tuple[Path, ...]) -> list[str]:
+    """cmd under bubblewrap, writing only to `scratch` and /dev. Its /tmp and $HOME are in `scratch`: your dirs show
+    through overlays that keep its writes, your files are copies, SCRATCH dirs are empty, `hide` (other runs) is
+    empty. So nothing it does to ~ (a hook, an MCP server, 1288 runs' chats in ~/.cursor) outlives it. /dev stays,
+    since /dev/shm holds logins."""
+    home, fake = Path.home(), scratch / "home"
+    fake.mkdir()
+    args = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--unshare-pid",
+            "--die-with-parent", "--bind", str(scratch / "tmp"), "/tmp", "--bind", str(fake), str(home)]
+
+    def overlay(d: Path) -> list[str]:
+        layer = scratch / "layers" / d.relative_to(home)
+        (layer / "up").mkdir(parents=True)
+        (layer / "work").mkdir()
+        return ["--overlay-src", str(d), "--overlay", str(layer / "up"), str(layer / "work"), str(d)]
+
+    for p in home.iterdir():  # not one overlay on ~: a mount in it makes that EINVAL; mounts aren't shown
+        if p in hide or p.name in SCRATCH or p.is_mount():
+            continue
+        if p.is_symlink():
+            (fake / p.name).symlink_to(os.readlink(p))
+        elif p.is_dir():
+            args += overlay(p)
+        elif p.is_file() and p.stat().st_size < KEEP_UNDER and os.access(p, os.R_OK):
+            shutil.copy2(p, fake)
+        elif p.is_file():  # read-only either way: a bind is cheaper for big files, and works for ones you can't read
+            args += ["--ro-bind", str(p), str(p)]
+    for d in SCRATCH:
+        (scratch / "empty" / d).mkdir(parents=True)
+        args += ["--bind", str(scratch / "empty" / d), str(home / d)]
+    args += [a for d in SHOW_THROUGH if (home / d).is_dir() for a in overlay(home / d)]
+    args += [a for d in SOCKETS if (home / d).is_dir() for a in ("--ro-bind", str(home / d), str(home / d))]
+    args += [a for d in hide for a in ("--tmpfs", str(d))]
+    return [*args, "--bind", str(scratch), str(scratch), *cmd]
+
+
+def sandbox_error() -> str | None:
+    """Why `sandbox` can't run here, else None."""
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)  # where runs keep their overlays: not every disk takes one
+    with tempfile.TemporaryDirectory(prefix=f"bakeoff-{os.getpid()}-", dir=WORK_ROOT, ignore_cleanup_errors=True) as tmp:
+        (Path(tmp) / "tmp").mkdir()
+        cmd = sandbox(["true"], Path(tmp), ())
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as e:  # no bwrap
+            return str(e)
+        return (p.stderr.strip() or f"exit {p.returncode}") if p.returncode else None
+
+
+def leave_out(d: str, names: list[str]) -> set[str]:
+    """copytree ignore: build output, caches, virtualenvs, and files too big to be source."""
+    def drop(p: Path) -> bool:
+        if p.is_symlink():
+            return False
+        if p.is_dir():
+            return p.name in ARTIFACTS or (p / "pyvenv.cfg").is_file()
+        return p.is_file() and p.stat().st_size >= KEEP_UNDER
+    return {n for n in names if drop(Path(d, n))}
+
+
+def run_one(run: Run, model: str, root: Path, timeout: int, rep: int = 1, confine: bool = False) -> Result:
     wd = root / run["task"] / run["variant"] / run_dir_name(model, rep)
-    check_disk(root, Path(tempfile.gettempdir()), UV_CACHE_ROOT)
-    UV_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    check_disk(root, WORK_ROOT)
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(wd, ignore_errors=True)  # partial dir from a crashed run
     wd.parent.mkdir(parents=True, exist_ok=True)
     prompt = run["prompt"]
     t0 = time.time()
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0))  # for version lag vs releases at run time
-    # outside --out, so the agent can't read other models' finished runs; cleaned up even when it leaves
-    # read-only dirs
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
-            tempfile.TemporaryDirectory(prefix="bakeoff-uv-", dir=UV_CACHE_ROOT, ignore_cleanup_errors=True) as uv_cache:
+    # cleaned up even when it leaves read-only dirs
+    with tempfile.TemporaryDirectory(prefix=f"bakeoff-{os.getpid()}-", dir=WORK_ROOT, ignore_cleanup_errors=True) as tmp:
+        scratch, work = Path(tmp), Path(tmp) / "work"
+        for d in ("work", "tmp", "uv"):
+            (scratch / d).mkdir()
         cmd = extra_cmd(model, prompt) if is_extra(model) else [
             "agent", "-p", "--yolo", "--trust", "--model", model, "--output-format", "stream-json",
-            "--workspace", tmp, prompt]
-        stream, err, code = agent(cmd, tmp, timeout, {**os.environ, "UV_CACHE_DIR": uv_cache})
+            "--workspace", str(work), prompt]
+        # the run's under --no-sandbox too, and when your env points them at a shared cache
+        env = {**os.environ, "UV_CACHE_DIR": str(scratch / "uv"), "TMPDIR": str(scratch / "tmp")}
+        if confine:  # every earlier answer: --out's, the other runs' and the repo's
+            cmd = sandbox(cmd, scratch, (root, WORK_ROOT, REPO_DIR))
+        stream, err, code = agent(cmd, str(work), timeout, env)
         wall_s = round(time.time() - t0)
+        stream_file = wd.parent / f"{wd.name}.stream.jsonl"  # before the copy, which can fail
+        stream_file.write_text(stream, encoding="utf-8")
+        stderr_file = wd.parent / f"{wd.name}.stderr.txt"
+        stderr_file.write_text(err, encoding="utf-8")  # always, so an earlier attempt's never lingers
+        (wd.parent / f"{wd.name}.prompt.txt").write_text(prompt, encoding="utf-8")
         try:
-            shutil.copytree(tmp, wd, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*ARTIFACTS))
+            shutil.copytree(work, wd, symlinks=True, dirs_exist_ok=True, ignore=leave_out)
         except shutil.Error as e:  # copies what it can, then lists what it couldn't (a FIFO, say)
             print(f"    warning: not copied to {wd}: {', '.join(Path(src).name for src, _, _ in e.args[0])}",
                   file=sys.stderr, flush=True)
         wd.chmod(0o755)  # not the temp dir's 0700
     # stderr too: a CLI can report a quota error, then hang until the timeout
-    status = "TIMEOUT" if code is None else f"exit {code}"
-    stream_file = wd.parent / f"{wd.name}.stream.jsonl"
-    stream_file.write_text(stream, encoding="utf-8")
-    stderr_file = wd.parent / f"{wd.name}.stderr.txt"
-    stderr_file.write_text(err, encoding="utf-8")  # always, so an earlier attempt's never lingers
-    (wd.parent / f"{wd.name}.prompt.txt").write_text(prompt, encoding="utf-8")
     if failure := cli_error(stream, err, code):
         kind, reason = failure
         raise kind(f"{reason} (stream in {stream_file})")
-    summary = summarize(stream, wd, run["style"])
+    summary = summarize(stream, wd, run["style"])  # what's kept: a uv cache's pyspark isn't the agent using Spark
+    status = "TIMEOUT" if code is None else f"exit {code}"
     if summary["invalid_answer"]:
         status += ", invalid answer"
     return {"task": run["task"], "variant": run["variant"], "style": run["style"], "mode": run["mode"],
@@ -1144,7 +1239,7 @@ def write_tally(path: Path, results: Sequence[Result]) -> None:
 
 
 # --- shared observations CSV: every run from every --out, in one long-format file for later analytics
-SHARED_CSV = os.environ.get("BAKEOFF_SHARED_CSV") or str(Path(__file__).resolve().parent / "data" / "observations.csv")
+SHARED_CSV = os.environ.get("BAKEOFF_SHARED_CSV") or str(REPO_DIR / "data" / "observations.csv")
 SHARED_FIELDS = ["run_id", "out", "out_id", "started", "task", "variant", "style", "mode", "preferred", "model",
                  "served_model", "rep", "prompt_sha", "template_sha", "harness_commit", "status", "ok",
                  "invalid_answer", "kind", "name", "version", "value"]
@@ -1218,7 +1313,7 @@ def observations(r: Result, out: OutDir) -> list[dict[str, Any]]:
         add("run", k, value=r.get(k))
     usage = r.get("usage")
     for k, v in flatten(usage if isinstance(usage, dict) else {}).items():  # nested counters too
-        if isinstance(v, (int, float)):
+        if isinstance(v, int | float):
             add("usage", k, value=v)
     for lang, loc in (r.get("languages") or {}).items():
         add("language", lang, (r.get("language_versions") or {}).get(lang), loc)
@@ -1356,7 +1451,7 @@ def recover_finals(results: Sequence[Result], root: Path) -> int:
 
 def harness_commit() -> str:
     """Git commit of this script + prompts, with -dirty if either has uncommitted changes."""
-    here = str(Path(__file__).resolve().parent)
+    here = str(REPO_DIR)
     try:
         head = subprocess.run(["git", "-C", here, "rev-parse", "--short=12", "HEAD"],
                               capture_output=True, text=True, check=True).stdout.strip()
@@ -1433,6 +1528,8 @@ def main() -> int:
                          "only the new repeats")
     ap.add_argument("--ask-jobs", type=int, default=20, help="ask runs at once (default %(default)s)")
     ap.add_argument("--build-jobs", type=int, default=10, help="build runs at once (default %(default)s)")
+    ap.add_argument("--no-sandbox", action="store_true",
+                    help="run agents unconfined: without bubblewrap they can write anywhere you can")
     ap.add_argument("--dry-run", action="store_true", help="print the (task, variant, model) runs and exit")
     ap.add_argument("--print-prompts", action="store_true", help="print each rendered prompt and exit")
     a = ap.parse_args()
@@ -1473,6 +1570,10 @@ def main() -> int:
             print(f"{run['task']}\t{run['variant']}\t{m}" + (f"\trep {rep}" if a.repeats > 1 else "")
                   + ("\t(done)" if (run["task"], run["variant"], m, rep) in done else ""))
         return 0
+    if not a.no_sandbox and (why := sandbox_error()):
+        sys.exit(f"bubblewrap can't keep agents to their run dir here ({why}): it needs bwrap 0.11+ and unprivileged "
+                 "user namespaces. Or pass --no-sandbox")
+    prune_dead_runs()
 
     root.mkdir(parents=True, exist_ok=True)
     out = out_dir(root)
@@ -1506,7 +1607,7 @@ def main() -> int:
     exported = time.monotonic()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so schedule can kill the agents
     # closed here, not whenever the generator is collected: exiting joins the worker threads, agents and all
-    with contextlib.closing(schedule(jobs, lambda j: run_one(j.run, j.model, root, a.timeout, j.rep),
+    with contextlib.closing(schedule(jobs, lambda j: run_one(j.run, j.model, root, a.timeout, j.rep, not a.no_sandbox),
                                      {"ask": a.ask_jobs, "build": a.build_jobs},
                                      a.quota_retries, a.quota_wait)) as ends:
         try:

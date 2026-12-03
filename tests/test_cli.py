@@ -37,7 +37,7 @@ def fake_path(tmp_path: Path) -> str:
 def bakeoff(tmp_path: Path, path: str, *args: str) -> str:
     cmd = [sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"), "--style", "ask",
            "--models", "claude", "--tasks", "raincloud_air_quality_small",
-           "--shared-csv", str(tmp_path / "observations.csv"), *args]
+           "--shared-csv", str(tmp_path / "observations.csv"), "--no-sandbox", *args]
     p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PATH": path}, check=True, timeout=60)
     return p.stdout
 
@@ -84,20 +84,19 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "built it"}}))
 
 
 def test_build_runs_go_in_parallel_each_in_its_own_temp_dir(tmp_path: Path) -> None:
-    bin_dir, tmp, out, where = tmp_path / "bin", tmp_path / "tmp", tmp_path / "out", tmp_path / "where"
+    bin_dir, out, where = tmp_path / "bin", tmp_path / "out", tmp_path / "where"
     bin_dir.mkdir()
-    tmp.mkdir()
     (bin_dir / "claude").write_text(FAKE_BUILDER.format(python=sys.executable))
     (bin_dir / "claude").chmod(0o755)
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(tmp),
-           "FAKE_WHERE": str(where)}
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_WHERE": str(where)}
     p = subprocess.run([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(out), "--style", "build",
                         "--mode", "float", "--models", "claude", "--tasks", "raincloud_air_quality_small",
-                        "--repeats", "3", "--ask-jobs", "1", "--build-jobs", "3", "--shared-csv", ""],
+                        "--repeats", "3", "--ask-jobs", "1", "--build-jobs", "3", "--shared-csv", "", "--no-sandbox"],
                        capture_output=True, text=True, env=env, timeout=60)
     assert p.returncode == 0, p.stderr
     cwds = [Path(line) for line in where.read_text().splitlines()]
-    assert len(set(cwds)) == 3 and {cwd.parent for cwd in cwds} == {tmp.resolve()}  # a temp dir each, not under --out
+    assert len(set(cwds)) == 3  # a temp dir each, not under --out
+    assert {cwd.parent.parent for cwd in cwds} == {(tmp_path / "home" / ".bakeoff-runs").resolve()}
     assert not any(cwd.exists() for cwd in cwds)
     runs, names = out / "raincloud_air_quality_small" / "float", ("claude", "claude.rep2", "claude.rep3")
     assert {(runs / name / "built_in.txt").read_text() for name in names} == {str(cwd) for cwd in cwds}
@@ -126,7 +125,8 @@ def test_a_kill_stops_the_agents_going(tmp_path: Path) -> None:
            "TMPDIR": str(tmp)}
     p = subprocess.Popen([sys.executable, str(REPO / "agent_bakeoff.py"), "--out", str(tmp_path / "out"),
                           "--style", "ask", "--models", "claude", "--tasks", "raincloud_air_quality_small",
-                          "--repeats", "1", "--shared-csv", ""], env=env, stdout=subprocess.DEVNULL)
+                          "--repeats", "1", "--shared-csv", "", "--no-sandbox"], env=env,
+                         stdout=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 20
         while len(list(pids.iterdir())) < 4 and time.monotonic() < deadline:  # float and prefer, both going

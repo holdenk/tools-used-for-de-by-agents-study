@@ -3,7 +3,16 @@ from typing import Any
 
 import pytest
 
+import agent_bakeoff as ab
+
 Result = dict[str, Any]
+
+
+@pytest.fixture(autouse=True)
+def runs_off_the_real_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WORK_ROOT here, and in any bakeoff a test starts (it gets this HOME)."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ab, "WORK_ROOT", tmp_path / "home" / ".bakeoff-runs")
 
 
 def make_result(task: str = "t", variant: str = "float", model: str = "m1", rep: int = 1,
