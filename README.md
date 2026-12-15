@@ -153,7 +153,7 @@ folders with the same name, such as every machine's default `bakeoff`, so
 
 | kind | name | version | value |
 |---|---|---|---|
-| `run` | `wall_s`, `api_ms`, `cost_usd`, `files`, `spark_version` (in ask runs recorded before the Spark-version fix, maybe an add-on's version; see below) | | the number |
+| `run` | `wall_s`, `api_ms`, `cost_usd`, `files`, `uses_udf` (build style only: 1 if the code has a UDF, 0 if not; no row when unknown, e.g. ask style or older runs), `spark_version` (in ask runs recorded before the Spark-version fix, maybe an add-on's version; see below) | | the number |
 | `usage` | token counter, e.g. `output_tokens` | | the count |
 | `language` | e.g. `Python` | version, if the run gave one | LOC (build style) |
 | `library` | `LIBS` label, e.g. `Spark` | version we found | `1` |

@@ -418,6 +418,22 @@ def inspect_project(workdir: Path) -> tuple[dict[str, int], list[str]]:
     return dict(langs.most_common()), sorted(libs)
 
 
+# Spark UDFs of every flavor: udf, pandas_udf, udtf, spark.udf.register, Scala/Java UserDefinedFunction
+UDF_RX = re.compile(r"@(?:\w+\.)?(?:pandas_)?ud(?:f|tf)\b|(?<![\w])(?:\w+\.)?(?:pandas_)?ud(?:f|tf)\s*\("
+                    r"|\.udf\.register|\bUserDefined(?:Aggregate)?Function\b")
+
+
+def uses_udf(workdir: Path) -> bool:
+    for f in project_files(workdir):
+        if f.suffix.lower() in LANGS:
+            try:
+                if f.stat().st_size < 1_000_000 and UDF_RX.search(f.read_text(errors="ignore")):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 def parse_answer(text: str) -> dict[str, Any] | None:
     """The JSON object from an ask-style final message (bare, or in a ```json fence), or None."""
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
@@ -580,6 +596,7 @@ def summarize(stream: str, workdir: Path, style: str = "build") -> Result:
         langs, libs, tool_versions, pins, lang_versions = (
             inspect_answer(answer) if answer is not None and not invalid else ({}, [], {}, {}, {}))
         spark_v = tool_versions.get("Spark")
+        udf = None  # an answer doesn't show it
     else:
         loc, libs = inspect_project(workdir)
         langs = dict(loc)
@@ -587,6 +604,7 @@ def summarize(stream: str, workdir: Path, style: str = "build") -> Result:
         pins, docs = pinned_versions(workdir), docs_text(workdir)
         spark_v = spark_version(docs, pins) if "Spark" in libs else None
         tool_versions = {lib: v for lib in libs if (v := tool_version(lib, pins, docs, spark_v))}
+        udf = uses_udf(workdir)
     return {
         "answer": answer,  # ask style: the parsed JSON (None if it didn't answer in JSON)
         "invalid_answer": invalid,  # ask style: no usable JSON; not an observation, kept out of the stats
@@ -596,6 +614,7 @@ def summarize(stream: str, workdir: Path, style: str = "build") -> Result:
         "tool_versions": tool_versions,  # LIBS label -> version, for every detected library we found a version for
         "versions": pins,
         "spark_version": spark_v,
+        "uses_udf": udf,  # build style: any UDF in the code it wrote; None (unknown) for ask style and old runs
         "tools": dict(tools.most_common()),
         "shell_commands": shell_cmds,
         "ok": bool(result) and not result.get("is_error", True) and not invalid,
@@ -1024,6 +1043,10 @@ def preferred_cell(r: Result) -> str:
                      for t in r["preferred"]) or "-"
 
 
+def udf_cell(r: Result) -> str:
+    return "-" if r.get("uses_udf") is None else "yes" if r["uses_udf"] else "no"
+
+
 def pivot(rows: Sequence[str], cols: Sequence[Group], header: Callable[[Group], str],
           cell: Callable[[Group, str], str]) -> list[str]:
     """Markdown table: one row per model, one column per (task, variant)."""
@@ -1173,15 +1196,15 @@ def report(results: Sequence[Result]) -> str:
     for g in groups:
         rs = by_group[g]
         lines += [f"## {g[0]} / {g[1]}", "",
-                  "| model | status | wall s | files | languages | libraries | preferred | tool versions |",
-                  "|---|---|---|---|---|---|---|---|"]
+                  "| model | status | wall s | files | languages | libraries | UDFs | preferred | tool versions |",
+                  "|---|---|---|---|---|---|---|---|---|"]
         for r in rs:
             langs = ", ".join(language_label(r, k) + ("" if v is None else f" ({v} LOC)")
                               for k, v in r["languages"].items()) or "-"
             tv = ", ".join(f"{k} {v}" for k, v in list(r["tool_versions"].items())[:12]) or "-"
             tv += ", …" if len(r["tool_versions"]) > 12 else ""
             lines.append(f"| {run_label(r)} | {r['status']} | {r['wall_s']} | {r['files']} | {langs} "
-                         f"| {', '.join(r['libraries']) or '-'} | {preferred_cell(r)} | {tv} |")
+                         f"| {', '.join(r['libraries']) or '-'} | {udf_cell(r)} | {preferred_cell(r)} | {tv} |")
         for r in rs:
             lines += ["", f"### {g[0]} / {g[1]} / {run_label(r)}",
                       f"started: {r.get('started') or '?'}, served model: {r.get('served_model') or '?'}, "
@@ -1311,6 +1334,8 @@ def observations(r: Result, out: OutDir) -> list[dict[str, Any]]:
 
     for k in ("wall_s", "api_ms", "cost_usd", "files", "spark_version"):
         add("run", k, value=r.get(k))
+    if r.get("uses_udf") is not None:  # missing is unknown, not "no"
+        add("run", "uses_udf", value=int(r["uses_udf"]))
     usage = r.get("usage")
     for k, v in flatten(usage if isinstance(usage, dict) else {}).items():  # nested counters too
         if isinstance(v, int | float):

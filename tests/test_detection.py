@@ -140,3 +140,20 @@ def test_summarize_ask_stream(workdir: Path) -> None:
 def test_summarize_invalid_answer(workdir: Path) -> None:
     s = ab.summarize('{"type": "result", "is_error": false, "result": "I would use Spark."}', workdir, "ask")
     assert s["invalid_answer"] and not s["ok"] and s["libraries"] == []
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("@udf(returnType=StringType())\ndef f(x): ...\n", True),
+    ("f = F.pandas_udf(g, 'double')\n", True),
+    ("spark.udf.register('f', g)\n", True),
+    ("val f = udf((x: Int) => x)\n", True),
+    ("df.groupBy('a').agg(F.sum('b'))  # built-ins only\n", False),
+    ("def build_validate(x): ...\n", False),
+])
+def test_uses_udf(workdir: Path, text: str, want: bool) -> None:
+    (workdir / "job.py").write_text(text)
+    assert ab.uses_udf(workdir) is want
+
+
+def test_udf_unknown_is_not_recorded_as_no() -> None:
+    assert ab.udf_cell({}) == "-" and ab.udf_cell({"uses_udf": False}) == "no"
